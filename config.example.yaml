@@ -1519,6 +1519,28 @@ observability:
     enable: false
     addr: "127.0.0.1:8316"
 
+  # Agent traces: one event per model execution with key name, models, tokens, latency and tool calls.
+  # Message text and reasoning text are never recorded. Tool-call arguments are recorded (capped at 8 KiB)
+  # and can contain sensitive content such as file contents written by a tool.
+  traces:
+    file:
+      # Append events to daily JSONL files
+      enabled: false
+      # Directory for trace files. Empty means <logs dir>/traces.
+      dir: ""
+      # Delete trace files older than this many days. 0 keeps them forever.
+      max-age-days: 0
+      # Delete the oldest trace files once their total exceeds this size (MB). 0 is unlimited.
+      max-total-size-mb: 0
+
+    postgres:
+      # Insert events into Postgres
+      enabled: false
+      # Name of the environment variable that holds the Postgres DSN. Never put the DSN itself here.
+      dsn-env: ""
+      # Delete rows older than this many days. 0 never deletes.
+      max-age-days: 0
+
 # Standard dynamic library plugins are trusted in-process code. They are disabled by default.
 # Build Go examples with go build -buildmode=c-shared for the target GOOS/GOARCH.
 # Other languages can implement the same C ABI and JSON method protocol.
