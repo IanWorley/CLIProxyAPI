@@ -138,6 +138,39 @@ func TestOpenAIResponsesParser(t *testing.T) {
 			wantResults: []ToolCall{result("call_new")},
 		},
 		{
+			// Codex CLI sends each parallel call followed by its own output.
+			name: "interleaved parallel calls record every output",
+			request: `{"input":[` +
+				`{"role":"user","content":"read both"},` +
+				`{"type":"reasoning","summary":[]},` +
+				`{"type":"function_call","call_id":"call_a","name":"cat","arguments":"{}"},` +
+				`{"type":"function_call_output","call_id":"call_a","output":"x"},` +
+				`{"type":"function_call","call_id":"call_b","name":"cat","arguments":"{}"},` +
+				`{"type":"function_call_output","call_id":"call_b","output":"y"}]}`,
+			wantResults: []ToolCall{result("call_a"), result("call_b")},
+		},
+		{
+			name: "grouped parallel calls record every output",
+			request: `{"input":[` +
+				`{"role":"user","content":"read both"},` +
+				`{"type":"reasoning","summary":[]},` +
+				`{"type":"function_call","call_id":"call_a","name":"cat","arguments":"{}"},` +
+				`{"type":"custom_tool_call","call_id":"call_b","name":"apply_patch","input":"*** Begin Patch"},` +
+				`{"type":"function_call_output","call_id":"call_a","output":"x"},` +
+				`{"type":"custom_tool_call_output","call_id":"call_b","output":"done"}]}`,
+			wantResults: []ToolCall{result("call_a"), result("call_b")},
+		},
+		{
+			name: "an assistant message ends the run of outputs",
+			request: `{"input":[` +
+				`{"type":"function_call","call_id":"call_old","name":"ls","arguments":"{}"},` +
+				`{"type":"function_call_output","call_id":"call_old","output":"a.txt"},` +
+				`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Listed."}]},` +
+				`{"type":"function_call","call_id":"call_new","name":"cat","arguments":"{}"},` +
+				`{"type":"function_call_output","call_id":"call_new","output":"x"}]}`,
+			wantResults: []ToolCall{result("call_new")},
+		},
+		{
 			name:    "string input carries no results",
 			request: `{"input":"hello"}`,
 		},

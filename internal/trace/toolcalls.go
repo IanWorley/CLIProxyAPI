@@ -193,16 +193,16 @@ func (a *callAccumulator) toolCalls() []ToolCall {
 	return calls
 }
 
-// resultsAfter walks entries after the last one isModelTurn accepts and
+// resultsAfter walks entries after the last one isBoundary accepts and
 // collects what toResults finds in each.
-func resultsAfter(entries ojson.Result, isModelTurn func(ojson.Result) bool, toResults func(ojson.Result, []ToolCall) []ToolCall) []ToolCall {
+func resultsAfter(entries ojson.Result, isBoundary func(ojson.Result) bool, toResults func(ojson.Result, []ToolCall) []ToolCall) []ToolCall {
 	if !entries.IsArray() {
 		return nil
 	}
 	items := entries.Array()
 	start := 0
 	for i := len(items) - 1; i >= 0; i-- {
-		if isModelTurn(items[i]) {
+		if isBoundary(items[i]) {
 			start = i + 1
 			break
 		}
@@ -261,12 +261,17 @@ const (
 	responsesCallTail       = "_call"
 )
 
+// openAIResponsesResults records the outputs in the trailing run of call and
+// output items. Responses input has no per-turn wrapper, and clients send
+// parallel calls either grouped or interleaved with their outputs, so a call
+// item cannot mark a turn. The run ends at any other item, such as reasoning
+// or a message.
 func openAIResponsesResults(body []byte) []ToolCall {
-	isModelTurn := func(item ojson.Result) bool {
+	endsToolRun := func(item ojson.Result) bool {
 		itemType := item.Get("type").String()
-		return strings.HasSuffix(itemType, responsesCallTail) || itemType == "reasoning" || item.Get("role").String() == "assistant"
+		return !strings.HasSuffix(itemType, responsesCallTail) && !strings.HasSuffix(itemType, responsesCallOutputTail)
 	}
-	return resultsAfter(ojson.GetBytesNoCopy(body, "input"), isModelTurn, func(item ojson.Result, results []ToolCall) []ToolCall {
+	return resultsAfter(ojson.GetBytesNoCopy(body, "input"), endsToolRun, func(item ojson.Result, results []ToolCall) []ToolCall {
 		if !strings.HasSuffix(item.Get("type").String(), responsesCallOutputTail) {
 			return results
 		}
