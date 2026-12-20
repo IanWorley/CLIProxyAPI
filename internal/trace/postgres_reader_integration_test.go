@@ -65,6 +65,12 @@ func TestPostgresReaderIntegrationMatchesFileReader(t *testing.T) {
 		"key":              {KeyName: "ci"},
 		"session":          {SessionID: "sess-a", Limit: 3},
 		"before":           {Before: readerT0.Add(2500 * time.Millisecond)},
+		// The window drops the first day; small pages split its ties.
+		"window from day 2": {Since: readerT0, Limit: 2},
+		// r1's calls fall before the window, so their results join nothing.
+		"window splits a call from its result": {Since: readerT0.Add(500 * time.Millisecond)},
+		"window and errors":                    {Since: readerT0.Add(500 * time.Millisecond), ErrorsOnly: true, Limit: 1},
+		"window inside day 1":                  {Since: readerT0.Add(-24*time.Hour + 2*time.Minute), Before: readerT0},
 	}
 	for name, filter := range filters {
 		assertSamePages(t, "requests "+name, readAllPages(t, file.Requests, filter), readAllPages(t, postgres.Requests, filter))

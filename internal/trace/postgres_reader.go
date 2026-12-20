@@ -16,6 +16,10 @@ const (
 	callKindSQL   = "'" + string(ToolCallKindCall) + "'"
 	resultKindSQL = "'" + string(ToolCallKindResult) + "'"
 
+	// Row queries page with LIMIT and fetch a page's ties with a second
+	// indexed lookup. Ranking them as Sessions does would also keep ties, but
+	// the planner then costs the whole window, and above jit_above_cost
+	// Postgres spends far longer compiling the query than running it.
 	// COLLATE "C" orders ids bytewise, the way the file reader compares them.
 	selectRequestsSQL = `SELECT request_id, session_id, parent_session_id, key_name, client_app,
 	client_protocol, requested_model, served_model, provider, status_code, failed,
@@ -30,24 +34,41 @@ FROM ` + traceToolCallsTable + `
 WHERE request_id = ANY($1)
 ORDER BY request_id, ordinal`
 
-	selectSessionsSQL = `SELECT e.session_id,
-	COALESCE(array_agg(DISTINCT e.key_name) FILTER (WHERE e.key_name <> ''), '{}'),
-	COALESCE(array_agg(DISTINCT e.client_app) FILTER (WHERE e.client_app <> ''), '{}'),
-	min(e.started_at), max(e.started_at), count(*), count(*) FILTER (WHERE e.failed), sum(c.calls)::bigint
-FROM ` + traceEventsTable + ` e
-CROSS JOIN LATERAL (
-	SELECT count(*) AS calls FROM ` + traceToolCallsTable + ` t
-	WHERE t.request_id = e.request_id AND t.kind = ` + callKindSQL + `
-) c
-WHERE e.session_id <> '' AND %s
-GROUP BY e.session_id
-HAVING %s
-ORDER BY max(e.started_at) DESC, e.session_id COLLATE "C" DESC
-%s`
+	// rank() keeps the newest limit sessions and every session that ties with
+	// the last in one pass, so the aggregation runs once per page. Tool calls
+	// are counted per request in one aggregate, then summed per
+	// session over the requests that pass the filters. The aggregate takes
+	// the window's request ids as an array so it reads trace_tool_calls
+	// through its primary key; a join lets the planner scan the whole table.
+	selectSessionsSQL = `SELECT session_id, key_names, client_apps, first_started_at, last_started_at,
+	request_count, error_count, tool_call_count
+FROM (
+	SELECT e.session_id,
+		COALESCE(array_agg(DISTINCT e.key_name) FILTER (WHERE e.key_name <> ''), '{}') AS key_names,
+		COALESCE(array_agg(DISTINCT e.client_app) FILTER (WHERE e.client_app <> ''), '{}') AS client_apps,
+		min(e.started_at) AS first_started_at, max(e.started_at) AS last_started_at,
+		count(*) AS request_count, count(*) FILTER (WHERE e.failed) AS error_count,
+		COALESCE(sum(c.calls), 0)::bigint AS tool_call_count,
+		rank() OVER (ORDER BY max(e.started_at) DESC) AS page_rank
+	FROM ` + traceEventsTable + ` e
+	LEFT JOIN (
+		SELECT t.request_id, count(*) AS calls
+		FROM ` + traceToolCallsTable + ` t
+		WHERE t.kind = ` + callKindSQL + ` AND t.request_id = ANY(ARRAY(
+			SELECT request_id FROM ` + traceEventsTable + ` WHERE started_at >= %[1]s
+		))
+		GROUP BY t.request_id
+	) c ON c.request_id = e.request_id
+	WHERE e.session_id <> '' AND e.started_at >= %[1]s AND %[2]s
+	GROUP BY e.session_id
+	HAVING %[3]s
+) ranked
+WHERE page_rank <= %[4]s
+ORDER BY last_started_at DESC, session_id COLLATE "C" DESC`
 
-	// Each call is a row with its earliest result; a result is a row only
-	// when no call shares its ids. NULL ids never compare equal, so entries
-	// without them stay unmatched.
+	// Each call is a row with its earliest result in the window; a result is
+	// a row only when no call in the window shares its ids. NULL ids never
+	// compare equal, so entries without them stay unmatched.
 	selectToolCallsSQL = `SELECT t.kind, COALESCE(t.session_id, ''), COALESCE(t.call_id, ''), t.name, t.arguments,
 	t.truncated, t.is_error, t.request_id, e.started_at,
 	r.name, r.request_id, r.started_at, r.is_error
@@ -58,16 +79,18 @@ LEFT JOIN LATERAL (
 	FROM ` + traceToolCallsTable + ` rt
 	JOIN ` + traceEventsTable + ` re ON re.request_id = rt.request_id
 	WHERE t.kind = ` + callKindSQL + ` AND rt.kind = ` + resultKindSQL + `
-		AND rt.session_id = t.session_id AND rt.call_id = t.call_id
+		AND rt.session_id = t.session_id AND rt.call_id = t.call_id AND re.started_at >= %[1]s
 	ORDER BY re.started_at, rt.request_id COLLATE "C", rt.ordinal
 	LIMIT 1
 ) r ON TRUE
-WHERE (t.kind = ` + callKindSQL + ` OR NOT EXISTS (
+WHERE e.started_at >= %[1]s AND (t.kind = ` + callKindSQL + ` OR NOT EXISTS (
 		SELECT 1 FROM ` + traceToolCallsTable + ` c
+		JOIN ` + traceEventsTable + ` ce ON ce.request_id = c.request_id
 		WHERE c.kind = ` + callKindSQL + ` AND c.session_id = t.session_id AND c.call_id = t.call_id
-	)) AND %s
+			AND ce.started_at >= %[1]s
+	)) AND %[2]s
 ORDER BY e.started_at DESC, t.request_id COLLATE "C" DESC, t.ordinal
-%s`
+%[3]s`
 
 	toolCallErrorSQL = `CASE WHEN t.kind = ` + callKindSQL + ` THEN COALESCE(r.is_error, FALSE) OR e.failed ELSE t.is_error END`
 )
@@ -131,14 +154,8 @@ func (q *queryArgs) cursorSQL(c cursor, timeColumn string) (string, string) {
 // its last time so the page holds every row that shares it.
 func pageWithTies[T any](filter Filter, at func(T) time.Time, fetch func(cursor) ([]T, error)) (Page[T], error) {
 	rows, err := fetch(cursor{before: filter.Before, limit: filter.Limit})
-	if err != nil {
-		return Page[T]{}, err
-	}
-	if rows == nil {
-		rows = []T{}
-	}
-	if len(rows) < filter.Limit {
-		return Page[T]{Items: rows}, nil
+	if err != nil || len(rows) < filter.Limit {
+		return pageOf(rows, filter.Limit, at), err
 	}
 	last := at(rows[len(rows)-1])
 	ties, err := fetch(cursor{at: last})
@@ -146,13 +163,14 @@ func pageWithTies[T any](filter Filter, at func(T) time.Time, fetch func(cursor)
 		return Page[T]{}, err
 	}
 	firstTie := slices.IndexFunc(rows, func(row T) bool { return at(row).Equal(last) })
-	return Page[T]{Items: append(rows[:firstTie], ties...), NextBefore: last}, nil
+	return pageOf(append(rows[:firstTie], ties...), filter.Limit, at), nil
 }
 
 func (r *postgresReader) Requests(ctx context.Context, filter Filter) (Page[TraceEvent], error) {
 	filter = filter.normalized()
 	page, err := pageWithTies(filter, func(e TraceEvent) time.Time { return e.StartedAt }, func(c cursor) ([]TraceEvent, error) {
 		var q queryArgs
+		q.where("started_at >= %s", filter.Since)
 		if filter.KeyName != "" {
 			q.where("key_name = %s", filter.KeyName)
 		}
@@ -231,46 +249,49 @@ func (r *postgresReader) attachToolCalls(ctx context.Context, events []TraceEven
 
 func (r *postgresReader) Sessions(ctx context.Context, filter Filter) (Page[SessionSummary], error) {
 	filter = filter.normalized()
-	return pageWithTies(filter, func(s SessionSummary) time.Time { return s.LastStartedAt }, func(c cursor) ([]SessionSummary, error) {
-		var q queryArgs
-		if filter.KeyName != "" {
-			q.where("e.key_name = %s", filter.KeyName)
-		}
-		if filter.SessionID != "" {
-			q.where("e.session_id = %s", filter.SessionID)
-		}
-		where := q.whereSQL()
-		having := []string{}
-		if filter.ErrorsOnly {
-			having = append(having, "count(*) FILTER (WHERE e.failed) > 0")
-		}
-		condition, limit := q.cursorSQL(c, "max(e.started_at)")
-		having = append(having, condition)
-		rows, err := r.pool.Query(ctx, fmt.Sprintf(selectSessionsSQL, where, strings.Join(having, " AND "), limit), q.values...)
-		if err != nil {
-			return nil, fmt.Errorf("query trace sessions: %w", err)
-		}
-		sessions, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (SessionSummary, error) {
-			var s SessionSummary
-			errScan := row.Scan(&s.SessionID, &s.KeyNames, &s.ClientApps, &s.FirstStartedAt, &s.LastStartedAt,
-				&s.RequestCount, &s.ErrorCount, &s.ToolCallCount)
-			// Sorted here rather than in SQL so the order is bytewise, as in the file reader.
-			slices.Sort(s.KeyNames)
-			slices.Sort(s.ClientApps)
-			s.FirstStartedAt, s.LastStartedAt = storedTime(s.FirstStartedAt), storedTime(s.LastStartedAt)
-			return s, errScan
-		})
-		if err != nil {
-			return nil, fmt.Errorf("read trace sessions: %w", err)
-		}
-		return sessions, nil
+	var q queryArgs
+	since := q.param(filter.Since)
+	if filter.KeyName != "" {
+		q.where("e.key_name = %s", filter.KeyName)
+	}
+	if filter.SessionID != "" {
+		q.where("e.session_id = %s", filter.SessionID)
+	}
+	where := q.whereSQL()
+	q.conditions = nil
+	if filter.ErrorsOnly {
+		q.conditions = append(q.conditions, "count(*) FILTER (WHERE e.failed) > 0")
+	}
+	if !filter.Before.IsZero() {
+		q.where("max(e.started_at) < %s", filter.Before)
+	}
+	having := q.whereSQL()
+	query := fmt.Sprintf(selectSessionsSQL, since, where, having, q.param(filter.Limit))
+	rows, err := r.pool.Query(ctx, query, q.values...)
+	if err != nil {
+		return Page[SessionSummary]{}, fmt.Errorf("query trace sessions: %w", err)
+	}
+	sessions, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (SessionSummary, error) {
+		var s SessionSummary
+		errScan := row.Scan(&s.SessionID, &s.KeyNames, &s.ClientApps, &s.FirstStartedAt, &s.LastStartedAt,
+			&s.RequestCount, &s.ErrorCount, &s.ToolCallCount)
+		// Sorted here rather than in SQL so the order is bytewise, as in the file reader.
+		slices.Sort(s.KeyNames)
+		slices.Sort(s.ClientApps)
+		s.FirstStartedAt, s.LastStartedAt = storedTime(s.FirstStartedAt), storedTime(s.LastStartedAt)
+		return s, errScan
 	})
+	if err != nil {
+		return Page[SessionSummary]{}, fmt.Errorf("read trace sessions: %w", err)
+	}
+	return pageOf(sessions, filter.Limit, func(s SessionSummary) time.Time { return s.LastStartedAt }), nil
 }
 
 func (r *postgresReader) ToolCalls(ctx context.Context, filter Filter) (Page[ToolCallRow], error) {
 	filter = filter.normalized()
 	return pageWithTies(filter, ToolCallRow.anchor, func(c cursor) ([]ToolCallRow, error) {
 		var q queryArgs
+		since := q.param(filter.Since)
 		if filter.KeyName != "" {
 			q.where("e.key_name = %s", filter.KeyName)
 		}
@@ -282,7 +303,7 @@ func (r *postgresReader) ToolCalls(ctx context.Context, filter Filter) (Page[Too
 		}
 		condition, limit := q.cursorSQL(c, "e.started_at")
 		q.conditions = append(q.conditions, condition)
-		rows, err := r.pool.Query(ctx, fmt.Sprintf(selectToolCallsSQL, q.whereSQL(), limit), q.values...)
+		rows, err := r.pool.Query(ctx, fmt.Sprintf(selectToolCallsSQL, since, q.whereSQL(), limit), q.values...)
 		if err != nil {
 			return nil, fmt.Errorf("query trace tool calls: %w", err)
 		}
