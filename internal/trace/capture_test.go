@@ -240,3 +240,20 @@ func TestClientAppFromUserAgent(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkCaptureEnabled(b *testing.B) {
+	q := newQueue(&collectingSink{}, queueCapacity, time.Now)
+	active.Store(q)
+	b.Cleanup(func() { active.Store(nil) })
+	plugin := usagePlugin{queue: q}
+	body := []byte(claudeToolResultRequest)
+	chunk := []byte(claudeToolUseResponse)
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := BeginCapture(context.Background(), "claude", body)
+		ObserveResponse(ctx, chunk)
+		plugin.HandleUsage(ctx, coreusage.Record{RequestID: "r"})
+		FinishCapture(ctx)
+		<-q.events
+	}
+}
