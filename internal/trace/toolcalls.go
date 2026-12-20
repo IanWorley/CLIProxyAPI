@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 )
 
 // maxPendingLineBytes bounds the partial SSE line held between stream chunks.
@@ -422,12 +423,13 @@ func claudeEvent(calls *callAccumulator, event ojson.Result) {
 }
 
 // Gemini generateContent. Calls and responses may lack ids; CallID then stays
-// empty rather than being synthesized.
+// empty rather than being synthesized. Request parts may be camelCase or
+// snake_case, as the Gemini request translator accepts both.
 
 func geminiResults(body []byte) []ToolCall {
 	return resultsAfter(ojson.GetBytesNoCopy(body, "contents"), hasRole("model"), func(content ojson.Result, results []ToolCall) []ToolCall {
 		content.Get("parts").ForEach(func(_, part ojson.Result) bool {
-			if response := part.Get("functionResponse"); response.IsObject() {
+			if response := translatorcommon.GeminiPartFunctionResponse(part); response.IsObject() {
 				results = append(results, ToolCall{
 					Kind:    ToolCallKindResult,
 					CallID:  response.Get("id").String(),

@@ -307,6 +307,14 @@ func TestGeminiParser(t *testing.T) {
 				{Kind: ToolCallKindResult, CallID: "call_err", Name: "rm", IsError: true},
 			},
 		},
+		{
+			// The Gemini request translator accepts snake_case parts too.
+			name: "snake_case function responses",
+			request: `{"contents":[` +
+				`{"role":"model","parts":[{"function_call":{"id":"call_a","name":"cat","args":{}}}]},` +
+				`{"role":"user","parts":[{"function_response":{"id":"call_a","name":"cat","response":{"error":"missing"}}}]}]}`,
+			wantResults: []ToolCall{{Kind: ToolCallKindResult, CallID: "call_a", Name: "cat", IsError: true}},
+		},
 	})
 }
 
