@@ -49,23 +49,14 @@ func TestNewPostgresSinkInvalidDSNErrorOmitsValue(t *testing.T) {
 	}
 }
 
-func TestPostgresPoolConfigDefaultsConnectTimeoutOnly(t *testing.T) {
+func TestPostgresPoolConfigSetsNoTimeoutOfItsOwn(t *testing.T) {
 	t.Setenv(testDSNEnv, "postgres://user@localhost/db")
 	poolConfig, err := postgresPoolConfig(testDSNEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := poolConfig.ConnConfig.ConnectTimeout; got != postgresConnectTimeout {
-		t.Fatalf("connect timeout = %v, want %v", got, postgresConnectTimeout)
-	}
-
-	t.Setenv(testDSNEnv, "postgres://user@localhost/db?connect_timeout=3")
-	poolConfig, err = postgresPoolConfig(testDSNEnv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := poolConfig.ConnConfig.ConnectTimeout, 3*time.Second; got != want {
-		t.Fatalf("connect timeout = %v, want the DSN's %v", got, want)
+	if got := poolConfig.ConnConfig.ConnectTimeout; got != 0 {
+		t.Fatalf("connect timeout = %v, want 0 (only the DSN may set one)", got)
 	}
 }
 
@@ -105,7 +96,11 @@ func TestTraceToolCallRowCarriesSessionAndNullsEmptyIDs(t *testing.T) {
 
 func TestRetentionCutoffUsesInjectedClock(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	sink := &postgresSink{nowFunc: func() time.Time { return now }, maxAge: maxAgeFromDays(7)}
+	maxAge, err := maxAgeFromDays(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &postgresSink{nowFunc: func() time.Time { return now }, maxAge: maxAge}
 	if got, want := sink.retentionCutoff(), time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC); !got.Equal(want) {
 		t.Fatalf("cutoff = %v, want %v", got, want)
 	}
@@ -113,8 +108,17 @@ func TestRetentionCutoffUsesInjectedClock(t *testing.T) {
 
 func TestMaxAgeFromDaysKeepsForeverWhenNotPositive(t *testing.T) {
 	for _, days := range []int{0, -1} {
-		if got := maxAgeFromDays(days); got != 0 {
-			t.Fatalf("maxAgeFromDays(%d) = %v, want 0", days, got)
+		if got, err := maxAgeFromDays(days); err != nil || got != 0 {
+			t.Fatalf("maxAgeFromDays(%d) = (%v, %v), want (0, nil)", days, got, err)
 		}
+	}
+}
+
+func TestMaxAgeFromDaysRejectsOverflow(t *testing.T) {
+	if got, err := maxAgeFromDays(int(maxRetentionDays)); err != nil || got <= 0 {
+		t.Fatalf("maxAgeFromDays(max) = (%v, %v), want a positive age", got, err)
+	}
+	if _, err := maxAgeFromDays(int(maxRetentionDays) + 1); err == nil {
+		t.Fatal("maxAgeFromDays(max+1) succeeded, want an error instead of a negative age")
 	}
 }

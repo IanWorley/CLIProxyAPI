@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -22,15 +23,15 @@ const (
 	traceEventsTable    = "trace_events"
 	traceToolCallsTable = "trace_tool_calls"
 
-	// postgresConnectTimeout bounds dialing and authenticating a pool
-	// connection when the DSN sets no connect_timeout. It is the only timeout
-	// the sink sets; queries run without one (AGENTS.md).
-	postgresConnectTimeout = 10 * time.Second
-
 	// retentionInterval is how often expired events are deleted.
 	retentionInterval = time.Hour
 
 	hoursPerDay = 24
+
+	// maxRetentionDays is the largest max-age-days that fits in a
+	// time.Duration; a larger value would overflow to a negative age and
+	// move the deletion cutoff into the future.
+	maxRetentionDays = int64(math.MaxInt64 / int64(hoursPerDay*time.Hour))
 
 	// postgresSchemaLock serializes schema creation across proxies sharing a
 	// database, because CREATE ... IF NOT EXISTS does not.
@@ -70,6 +71,10 @@ func newPostgresSink(cfg config.TracePostgresSinkConfig) (Sink, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
+	maxAge, errAge := maxAgeFromDays(cfg.MaxAgeDays)
+	if errAge != nil {
+		return nil, errAge
+	}
 	poolConfig, err := postgresPoolConfig(cfg.DSNEnv)
 	if err != nil {
 		return nil, err
@@ -78,7 +83,7 @@ func newPostgresSink(cfg config.TracePostgresSinkConfig) (Sink, error) {
 	if errOpen != nil {
 		return nil, errOpen
 	}
-	sink.maxAge = maxAgeFromDays(cfg.MaxAgeDays)
+	sink.maxAge = maxAge
 	sink.startRetention()
 	return sink, nil
 }
@@ -97,9 +102,6 @@ func postgresPoolConfig(dsnEnv string) (*pgxpool.Config, error) {
 	if err != nil {
 		// The parse error quotes the DSN, so it is dropped.
 		return nil, fmt.Errorf("environment variable %s does not hold a valid Postgres DSN", dsnEnv)
-	}
-	if poolConfig.ConnConfig.ConnectTimeout == 0 {
-		poolConfig.ConnConfig.ConnectTimeout = postgresConnectTimeout
 	}
 	return poolConfig, nil
 }
@@ -171,11 +173,14 @@ func (s *postgresSink) Close() error {
 }
 
 // maxAgeFromDays converts max-age-days; a value <= 0 keeps rows forever.
-func maxAgeFromDays(days int) time.Duration {
+func maxAgeFromDays(days int) (time.Duration, error) {
 	if days <= 0 {
-		return 0
+		return 0, nil
 	}
-	return time.Duration(days) * hoursPerDay * time.Hour
+	if int64(days) > maxRetentionDays {
+		return 0, fmt.Errorf("max-age-days %d exceeds the maximum of %d", days, maxRetentionDays)
+	}
+	return time.Duration(days) * hoursPerDay * time.Hour, nil
 }
 
 // startRetention sweeps once now, so frequent restarts still prune, and then

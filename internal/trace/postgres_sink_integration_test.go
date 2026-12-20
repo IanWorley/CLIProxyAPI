@@ -198,7 +198,11 @@ func TestPostgresSinkIntegrationRetentionDeletesExpiredEvents(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	sink.nowFunc = func() time.Time { return now }
-	sink.maxAge = maxAgeFromDays(7)
+	maxAge, errAge := maxAgeFromDays(7)
+	if errAge != nil {
+		t.Fatal(errAge)
+	}
+	sink.maxAge = maxAge
 	cutoff := sink.retentionCutoff()
 	call := ToolCall{Kind: ToolCallKindCall, CallID: "call_old", Name: "bash"}
 	if err := sink.Write(ctx, []TraceEvent{
