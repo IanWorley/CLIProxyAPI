@@ -369,3 +369,43 @@ func TestManagerDeepClonesMeasurementsAcrossConsumersAndCaller(t *testing.T) {
 		t.Fatalf("second consumer saw mutated measurement: %+v, want workbuddy.credits=0.01 credits", measurements[0])
 	}
 }
+
+type gatedUsagePlugin struct {
+	gate      chan struct{}
+	delivered chan Record
+}
+
+func (p *gatedUsagePlugin) HandleUsage(_ context.Context, record Record) {
+	<-p.gate
+	p.delivered <- record
+}
+
+func TestManagerWaitReturnsOnceRecordsPublishedBeforeStopAreDelivered(t *testing.T) {
+	mgr := NewManager(10)
+	plugin := &gatedUsagePlugin{gate: make(chan struct{}), delivered: make(chan Record, 2)}
+	mgr.Register(plugin)
+	mgr.Publish(context.Background(), Record{RequestID: "first"})
+	mgr.Publish(context.Background(), Record{RequestID: "second"})
+	mgr.Stop()
+
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := mgr.Wait(expired); err != context.Canceled {
+		t.Fatalf("Wait while the plugin is blocked = %v, want context.Canceled", err)
+	}
+	close(plugin.gate)
+	if err := mgr.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait = %v", err)
+	}
+	if got := len(plugin.delivered); got != 2 {
+		t.Fatalf("delivered %d records before Wait returned, want 2", got)
+	}
+}
+
+func TestManagerWaitReturnsWhenNeverStarted(t *testing.T) {
+	mgr := NewManager(10)
+	mgr.Stop()
+	if err := mgr.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait = %v", err)
+	}
+}
