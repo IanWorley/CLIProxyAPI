@@ -71,10 +71,13 @@ type captureKey struct{}
 
 // capture joins one model execution's response tap with its usage Records.
 // The tap finishes when the request lifecycle completes; Records arrive on
-// the usage manager's goroutine in either order relative to that. Failed
-// Records emit at once. A successful Record emits once the tap has finished,
-// and the first one takes the tool calls. Nothing outside ctx references a
-// capture, so a half that never arrives leaves nothing behind.
+// the usage manager's goroutine in either order relative to that. Records
+// that arrive first wait for the finish. At the finish the tool calls go to
+// the first successful waiting Record, or else to the last failed one, so a
+// failed attempt or a broken stream keeps its calls. A Record arriving after
+// the finish emits at once and takes the tool calls only if no Record has.
+// Every Record emits exactly once. Nothing outside ctx references a capture,
+// so a half that never arrives leaves nothing behind.
 type capture struct {
 	queue    *queue
 	protocol ClientProtocol
@@ -154,8 +157,11 @@ func (c *capture) finish() {
 	c.finished = true
 	c.toolCalls = append(c.toolCalls, c.response.toolCalls()...)
 	c.response = nil
+	if holder := toolCallHolder(c.pending); holder >= 0 {
+		c.attachLocked(&c.pending[holder])
+	}
 	for _, event := range c.pending {
-		c.emitLocked(event)
+		c.queue.Enqueue(event)
 	}
 	c.pending = nil
 }
@@ -163,24 +169,36 @@ func (c *capture) finish() {
 func (c *capture) addRecord(event TraceEvent) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	switch {
-	case event.Failed:
-		c.queue.Enqueue(event)
-	case !c.finished:
+	if !c.finished {
 		c.pending = append(c.pending, event)
-	default:
-		c.emitLocked(event)
+		return
 	}
+	c.attachLocked(&event)
+	c.queue.Enqueue(event)
 }
 
-func (c *capture) emitLocked(event TraceEvent) {
-	if !c.attached {
-		c.attached = true
-		if len(c.toolCalls) > 0 {
-			event.ToolCalls = c.toolCalls
+// toolCallHolder picks the Record that carries the tool calls: the first
+// successful one, else the last failed one. It returns -1 for no Records.
+func toolCallHolder(events []TraceEvent) int {
+	holder := -1
+	for i, event := range events {
+		if !event.Failed {
+			return i
 		}
+		holder = i
 	}
-	c.queue.Enqueue(event)
+	return holder
+}
+
+// attachLocked gives event the tool calls unless an earlier Record took them.
+func (c *capture) attachLocked(event *TraceEvent) {
+	if c.attached {
+		return
+	}
+	c.attached = true
+	if len(c.toolCalls) > 0 {
+		event.ToolCalls = c.toolCalls
+	}
 }
 
 // usagePlugin turns each usage Record into a TraceEvent. Records from paths

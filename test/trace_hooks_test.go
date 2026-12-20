@@ -30,7 +30,6 @@ import (
 
 const (
 	traceGuardModel    = "trace-guard-model"
-	traceGuardAuthID   = "trace-guard-auth"
 	traceGuardWaitStep = 10 * time.Millisecond
 	traceGuardDeadline = 5 * time.Second
 )
@@ -58,7 +57,7 @@ func TestTraceHooksCaptureEveryProtocol(t *testing.T) {
 		t.Fatalf("start traces: %v", err)
 	}
 	t.Cleanup(func() { _ = trace.Stop() })
-	router := newTraceGuardRouter(t)
+	router := newTraceGuardRouter(t, &traceGuardExecutor{}, traceGuardModel)
 
 	var cases []traceGuardCase
 	for _, stream := range []bool{false, true} {
@@ -191,17 +190,19 @@ func readCompleteLines(t *testing.T, path string) []string {
 	}
 }
 
-func newTraceGuardRouter(t *testing.T) *gin.Engine {
+// newTraceGuardRouter serves the four client protocols through the auth
+// manager, with executor as the only credential for model.
+func newTraceGuardRouter(t *testing.T, executor coreauth.ProviderExecutor, model string) *gin.Engine {
 	t.Helper()
-	executor := &traceGuardExecutor{}
+	authID := executor.Identifier() + "-auth"
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{ID: traceGuardAuthID, Provider: executor.Identifier(), Status: coreauth.StatusActive}
+	auth := &coreauth.Auth{ID: authID, Provider: executor.Identifier(), Status: coreauth.StatusActive}
 	if _, err := manager.Register(context.Background(), auth); err != nil {
 		t.Fatalf("register auth: %v", err)
 	}
-	registry.GetGlobalRegistry().RegisterClient(traceGuardAuthID, executor.Identifier(), []*registry.ModelInfo{{ID: traceGuardModel}})
-	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(traceGuardAuthID) })
+	registry.GetGlobalRegistry().RegisterClient(authID, executor.Identifier(), []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	router := gin.New()

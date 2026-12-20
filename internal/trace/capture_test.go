@@ -114,6 +114,64 @@ func TestCaptureAttachesToolCallsToTheSuccessfulRetry(t *testing.T) {
 	}
 }
 
+// failedRecord is what an executor's usage reporter publishes when an
+// upstream attempt fails.
+func failedRecord(requestID string, status int) coreusage.Record {
+	return coreusage.Record{RequestID: requestID, Failed: true, Fail: coreusage.Failure{StatusCode: status, Body: "upstream error"}}
+}
+
+func TestCaptureAttachesToolCallsToTheLastFailedRecordWhenNoneSucceed(t *testing.T) {
+	for _, finishFirst := range []bool{false, true} {
+		name := map[bool]string{false: "records first", true: "finish first"}[finishFirst]
+		t.Run(name, func(t *testing.T) {
+			q := useQueue(t)
+			ctx := beginClaudeTurn()
+			plugin := usagePlugin{queue: q}
+			if finishFirst {
+				FinishCapture(ctx)
+			}
+			plugin.HandleUsage(ctx, failedRecord("attempt-1", http.StatusTooManyRequests))
+			if !finishFirst {
+				plugin.HandleUsage(ctx, failedRecord("attempt-2", http.StatusBadGateway))
+				if got := emitted(q); len(got) != 0 {
+					t.Fatalf("emitted %d failed records before the response finished", len(got))
+				}
+				FinishCapture(ctx)
+			}
+
+			got := emitted(q)
+			withTools := 0
+			for _, event := range got {
+				if len(event.ToolCalls) > 0 {
+					withTools++
+					if !sameToolCalls(event.ToolCalls, claudeTurnToolCalls) {
+						t.Fatalf("tool calls = %+v, want the turn's", event.ToolCalls)
+					}
+				}
+			}
+			last := got[len(got)-1]
+			if withTools != 1 || len(last.ToolCalls) == 0 {
+				t.Fatalf("events = %+v, want the turn's tool calls on the last failed record only", got)
+			}
+		})
+	}
+}
+
+// A stream that sent a tool call and then broke off: the executor reports the
+// incomplete stream as a failure, and the call must still be recorded.
+func TestCaptureKeepsCallsOfAnIncompleteStream(t *testing.T) {
+	q := useQueue(t)
+	ctx := BeginCapture(context.Background(), "openai", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+	ObserveResponse(ctx, []byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_sent","function":{"name":"f","arguments":"{}"}}]}}]}`))
+	usagePlugin{queue: q}.HandleUsage(ctx, failedRecord("r1", http.StatusBadGateway))
+	FinishCapture(ctx)
+
+	got := emitted(q)
+	if len(got) != 1 || !got[0].Failed || !sameToolCalls(got[0].ToolCalls, []ToolCall{call("call_sent", "f", `{}`)}) {
+		t.Fatalf("events = %+v, want one failed event carrying call_sent", got)
+	}
+}
+
 func TestCaptureReleasesPendingRecordWhenClientDisconnects(t *testing.T) {
 	q := useQueue(t)
 	// A stream that sent part of a call before the client went away.
