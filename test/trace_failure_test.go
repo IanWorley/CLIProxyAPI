@@ -113,3 +113,42 @@ func (*traceFailingExecutor) CountTokens(context.Context, *coreauth.Auth, coreex
 func (*traceFailingExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
 	return nil, errors.New("not implemented")
 }
+
+const tracePanickingModel = "trace-panicking-model"
+
+// TestTraceEmitsRecordsWhenNonStreamHandlerPanics covers a request whose
+// attempt published a failure before the handler panicked. Gin recovery skips
+// the request lifecycle, so without a deferred finish the held failure Record
+// would never be written.
+func TestTraceEmitsRecordsWhenNonStreamHandlerPanics(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	traceDir := t.TempDir()
+	if err := trace.Start(config.TracesConfig{File: config.TraceFileSinkConfig{Enabled: true, Dir: traceDir}}, ""); err != nil {
+		t.Fatalf("start traces: %v", err)
+	}
+	t.Cleanup(func() { _ = trace.Stop() })
+
+	router := newTraceGuardRouter(t, &tracePanickingExecutor{}, tracePanickingModel)
+	body := `{"model":"` + tracePanickingModel + `","messages":[{"role":"user","content":"go"}]}`
+	httpRequest := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	httpRequest.Header.Set("Content-Type", "application/json")
+	func() {
+		defer func() { _ = recover() }()
+		router.ServeHTTP(httptest.NewRecorder(), httpRequest)
+	}()
+
+	events := waitForTraceLines(t, traceDir, 1)
+	if !ojson.Get(events[0], "failed").Bool() {
+		t.Fatalf("event = %s, want the failed attempt's Record", events[0])
+	}
+}
+
+// tracePanickingExecutor publishes a failed attempt, then panics.
+type tracePanickingExecutor struct{ traceFailingExecutor }
+
+func (*tracePanickingExecutor) Identifier() string { return "trace-panicking" }
+
+func (e *tracePanickingExecutor) Execute(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+	helps.NewUsageReporter(ctx, e.Identifier(), req.Model, auth).PublishFailure(ctx, traceUpstreamError{})
+	panic("trace test: executor panicked after a failed attempt")
+}

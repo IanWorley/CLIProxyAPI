@@ -138,6 +138,25 @@ func FinishCapture(ctx context.Context) {
 	}
 }
 
+// FinishCaptureOnPanic is deferred by a synchronous handler. A panic skips the
+// request lifecycle that normally finishes the capture, which would strand the
+// Records it holds, so it finishes the capture and re-panics. Without a panic
+// it does nothing, leaving the finish to the lifecycle so late Records still
+// join before it.
+func FinishCaptureOnPanic(ctx context.Context) {
+	recovered := recover()
+	if recovered == nil {
+		return
+	}
+	FinishCapture(ctx)
+	panic(recovered)
+}
+
+// Running reports whether trace sinks are running.
+func Running() bool {
+	return active.Load() != nil
+}
+
 func captureFrom(ctx context.Context) *capture {
 	if ctx == nil {
 		return nil
