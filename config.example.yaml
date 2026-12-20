@@ -1524,7 +1524,8 @@ observability:
   # and can contain sensitive content such as file contents written by a tool.
   traces:
     file:
-      # Append events to daily JSONL files
+      # Append events to daily JSONL files named traces-YYYY-MM-DD.jsonl (UTC day), one JSON object
+      # per line, readable only by the proxy's user. Read at startup; changes need a restart.
       enabled: false
       # Directory for trace files. Empty means <logs dir>/traces.
       dir: ""

@@ -45,6 +45,13 @@ const maxToolArgumentBytes = 8 * 1024
 // the trailing tool results that answer the latest assistant turn of the
 // request. Older results in the history are not re-recorded. This keeps
 // capture stateless across requests.
+//
+// OpenAI Responses input has no per-turn wrapper, so there the trailing
+// results are every output in the final run of call and output items, ended
+// by a reasoning item or a message. Known limitation: two consecutive
+// tool-only turns with nothing between them look the same as one turn whose
+// parallel calls were sent back interleaved, so the older turn's results are
+// recorded again.
 type ToolCall struct {
 	Kind   ToolCallKind `json:"kind"`
 	CallID string       `json:"call_id"`
