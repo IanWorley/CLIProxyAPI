@@ -19,15 +19,15 @@ const (
 	dropWarnInterval = time.Minute
 )
 
-// queue decouples request goroutines from sink I/O. Enqueue never blocks; a
-// single drain goroutine batches events to the sink.
+// queue decouples request goroutines from sink I/O. Enqueue never blocks or
+// logs; a single drain goroutine batches events to the sink and reports drops.
 type queue struct {
 	events  chan TraceEvent
 	sink    Sink
 	now     func() time.Time
 	dropped atomic.Uint64
 
-	warnMu       sync.Mutex
+	// Owned by the drain goroutine.
 	lastWarnAt   time.Time
 	droppedAtLog uint64
 
@@ -51,19 +51,24 @@ func (q *queue) start() {
 	go q.drain()
 }
 
-// Enqueue hands an event to the drain goroutine, dropping it when the queue is full.
+// Enqueue hands an event to the drain goroutine. When the queue is full it
+// only counts the drop; the drain goroutine reports it.
 func (q *queue) Enqueue(event TraceEvent) {
 	select {
 	case q.events <- event:
 	default:
-		q.drop()
+		q.dropped.Add(1)
 	}
 }
 
-func (q *queue) drop() {
-	total := q.dropped.Add(1)
-	q.warnMu.Lock()
-	defer q.warnMu.Unlock()
+// reportDrops warns about drops since the last warning, at most once per
+// dropWarnInterval. Drops only happen while the queue is full, so the drain
+// goroutine always has queued events to write, and calls this after them.
+func (q *queue) reportDrops() {
+	total := q.dropped.Load()
+	if total == q.droppedAtLog {
+		return
+	}
 	now := q.now()
 	if !q.lastWarnAt.IsZero() && now.Sub(q.lastWarnAt) < dropWarnInterval {
 		return
@@ -106,6 +111,7 @@ func (q *queue) fill(batch []TraceEvent) []TraceEvent {
 
 func (q *queue) write(batch []TraceEvent) {
 	_ = q.sink.Write(context.Background(), batch)
+	q.reportDrops()
 }
 
 // Close writes every queued event, then closes the sink. Events enqueued
