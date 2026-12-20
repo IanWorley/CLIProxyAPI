@@ -53,11 +53,19 @@ func newFileSink(cfg config.TraceFileSinkConfig, logsDir string) (Sink, error) {
 
 func openFileSink(cfg config.TraceFileSinkConfig, logsDir string, now func() time.Time) (*fileSink, error) {
 	dir := strings.TrimSpace(cfg.Dir)
-	if dir == "" {
+	isDefaultDir := dir == ""
+	if isDefaultDir {
 		dir = filepath.Join(logsDir, defaultTraceDirName)
 	}
 	if err := os.MkdirAll(dir, traceDirMode); err != nil {
 		return nil, fmt.Errorf("create trace dir: %w", err)
+	}
+	// The default dir holds only trace files, so an existing one is narrowed.
+	// An operator-chosen dir may be shared and keeps its mode.
+	if isDefaultDir {
+		if err := restrictMode(dir, traceDirMode); err != nil {
+			return nil, err
+		}
 	}
 	sink := &fileSink{
 		dir:           dir,
@@ -100,13 +108,37 @@ func (s *fileSink) rollTo(day string) error {
 	if err := s.Close(); err != nil {
 		log.WithError(err).Warn("close previous trace file")
 	}
-	file, err := os.OpenFile(filepath.Join(s.dir, traceFilePrefix+day+traceFileSuffix), os.O_CREATE|os.O_APPEND|os.O_WRONLY, traceFileMode)
+	path := filepath.Join(s.dir, traceFilePrefix+day+traceFileSuffix)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, traceFileMode)
 	if err != nil {
 		return fmt.Errorf("open trace file: %w", err)
+	}
+	// The create mode only applies to a new file; a day file left by an older
+	// run or another tool may be wider.
+	if errRestrict := restrictMode(path, traceFileMode); errRestrict != nil {
+		if errClose := file.Close(); errClose != nil {
+			log.WithError(errClose).Warn("close trace file")
+		}
+		return errRestrict
 	}
 	s.file, s.day = file, day
 	if errSweep := s.sweep(); errSweep != nil {
 		log.WithError(errSweep).Warn("trace file retention sweep failed")
+	}
+	return nil
+}
+
+// restrictMode sets path to mode when its permissions grant anything more.
+func restrictMode(path string, mode os.FileMode) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.Mode().Perm()&^mode == 0 {
+		return nil
+	}
+	if err = os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("%s has mode %o, wider than %o, and could not be restricted: %w", path, info.Mode().Perm(), mode, err)
 	}
 	return nil
 }

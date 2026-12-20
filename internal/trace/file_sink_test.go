@@ -133,6 +133,39 @@ func TestFileSinkSweepsAgainOnDayRollover(t *testing.T) {
 	}
 }
 
+func TestFileSinkRestrictsAnExistingDayFileAndDefaultDir(t *testing.T) {
+	logsDir := t.TempDir()
+	dir := filepath.Join(logsDir, defaultTraceDirName)
+	const sharedDirMode, sharedFileMode os.FileMode = 0o755, 0o644
+	if err := os.Mkdir(dir, sharedDirMode); err != nil {
+		t.Fatal(err)
+	}
+	clock := &fakeClock{at: time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)}
+	today := filepath.Join(dir, traceFileName("2026-12-20"))
+	if err := os.WriteFile(today, nil, sharedFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(today, sharedFileMode); err != nil {
+		t.Fatal(err)
+	}
+
+	sink, err := openFileSink(config.TraceFileSinkConfig{Enabled: true}, logsDir, clock.now)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = sink.Close() })
+
+	for path, want := range map[string]os.FileMode{dir: traceDirMode, today: traceFileMode} {
+		info, errStat := os.Stat(path)
+		if errStat != nil {
+			t.Fatal(errStat)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s mode = %o, want %o", path, got, want)
+		}
+	}
+}
+
 func TestNewFileSinkDisabledReturnsNil(t *testing.T) {
 	sink, err := newFileSink(config.TraceFileSinkConfig{}, t.TempDir())
 	if sink != nil || err != nil {
