@@ -1535,11 +1535,12 @@ observability:
       max-total-size-mb: 0
 
     postgres:
-      # Insert events into Postgres
+      # Insert events into Postgres. The trace_events and trace_tool_calls tables are created at startup.
       enabled: false
-      # Name of the environment variable that holds the Postgres DSN. Never put the DSN itself here.
+      # Name of the environment variable that holds the Postgres DSN, e.g. "TRACE_PG_DSN".
+      # Never put the DSN itself here. Startup fails if the variable is unset or empty.
       dsn-env: ""
-      # Delete rows older than this many days. 0 never deletes.
+      # Delete rows older than this many days, checked at startup and hourly. 0 never deletes.
       max-age-days: 0
 
 # Standard dynamic library plugins are trusted in-process code. They are disabled by default.
