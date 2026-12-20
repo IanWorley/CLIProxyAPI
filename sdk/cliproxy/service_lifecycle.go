@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/trace"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -430,7 +431,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 		s.shutdownAntigravitySnapshotTracking()
 		helps.RetireProxyPoolPublisher(s.proxyPoolPublisher)
-		stopUsageThenTraces(ctx, usage.DefaultManager(), stopTraces)
+		stopUsageThenTraces(ctx, usage.DefaultManager(), trace.Running(), stopTraces)
 	})
 	return errors.Join(refreshErr, shutdownErr)
 }

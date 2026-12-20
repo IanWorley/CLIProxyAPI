@@ -37,11 +37,16 @@ type usageDispatcher interface {
 	Wait(context.Context) error
 }
 
-// stopUsageThenTraces stops usage delivery and waits, bounded by ctx, until
-// records already published reach every plugin, the trace plugin among them,
-// so their events are queued before closeTraces writes and closes the sinks.
-func stopUsageThenTraces(ctx context.Context, usageManager usageDispatcher, closeTraces func()) {
+// stopUsageThenTraces stops usage delivery. When traces run, it waits, bounded
+// by ctx, until records already published reach every plugin, the trace plugin
+// among them, so their events are queued before closeTraces writes and closes
+// the sinks. With traces off nothing needs the drain, so it does not wait.
+func stopUsageThenTraces(ctx context.Context, usageManager usageDispatcher, tracesRunning bool, closeTraces func()) {
 	usageManager.Stop()
+	if !tracesRunning {
+		closeTraces()
+		return
+	}
 	if err := usageManager.Wait(ctx); err != nil {
 		log.WithError(err).Warn("usage records were still dispatching when the trace sinks closed")
 	}

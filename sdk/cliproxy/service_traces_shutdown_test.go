@@ -50,11 +50,26 @@ func TestShutdownDeliversPublishedUsageBeforeClosingTraces(t *testing.T) {
 	manager.Publish(context.Background(), usage.Record{RequestID: "in-flight"})
 
 	deliveredWhenTracesClosed := false
-	stopUsageThenTraces(context.Background(), waitObservedManager{Manager: manager, onWait: openGate}, func() {
+	stopUsageThenTraces(context.Background(), waitObservedManager{Manager: manager, onWait: openGate}, true, func() {
 		deliveredWhenTracesClosed = plugin.wasDelivered()
 		openGate()
 	})
 	if !deliveredWhenTracesClosed {
 		t.Fatal("trace sinks closed before the published usage record reached the trace plugin")
+	}
+}
+
+// With traces off nothing needs the drain, so shutdown keeps its old behavior
+// and never blocks on a slow usage plugin.
+func TestShutdownWithTracesOffDoesNotWaitForUsage(t *testing.T) {
+	manager := usage.NewManager(1)
+	waited := false
+	closed := false
+	stopUsageThenTraces(context.Background(), waitObservedManager{Manager: manager, onWait: func() { waited = true }}, false, func() { closed = true })
+	if waited {
+		t.Fatal("shutdown waited on usage dispatch with traces off")
+	}
+	if !closed {
+		t.Fatal("shutdown skipped closing traces")
 	}
 }
