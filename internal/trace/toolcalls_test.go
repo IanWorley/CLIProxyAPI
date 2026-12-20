@@ -93,6 +93,17 @@ func TestOpenAIChatParser(t *testing.T) {
 			wantResults: []ToolCall{result("call_a"), result("call_b")},
 		},
 		{
+			// With n > 1, each chunk may carry one choice at array position 0.
+			name: "multi-choice stream keys calls by the declared choice index",
+			response: []string{
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c0","function":{"name":"f","arguments":"{\"a\":"}}]}}]}`,
+				`{"choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"id":"call_c1","function":{"name":"g","arguments":"{\"b\":"}}]}}]}`,
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}`,
+				`{"choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]}}]}`,
+			},
+			wantCalls: []ToolCall{call("call_c0", "f", `{"a":1}`), call("call_c1", "g", `{"b":2}`)},
+		},
+		{
 			name:    "a new user turn after the assistant reply carries no results",
 			request: `{"messages":[{"role":"assistant","tool_calls":[{"id":"call_a"}]},{"role":"tool","tool_call_id":"call_a"},{"role":"assistant","content":"done"},{"role":"user","content":"thanks"}]}`,
 		},
@@ -114,6 +125,29 @@ func TestOpenAIResponsesParser(t *testing.T) {
 				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"" + callID + "\",\"name\":\"get_weather\",\"arguments\":\"{}\"}]}}\n\n",
 			},
 			wantCalls: []ToolCall{call(callID, "get_weather", `{"city":"Paris"}`)},
+		},
+		{
+			// The native Codex stream hands the hook one SSE line per chunk; the
+			// handler adds the framing newlines after the hook.
+			name: "stream of unframed one-line chunks",
+			response: []string{
+				"event: response.output_item.done",
+				`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"cat","arguments":"{}"}}`,
+				"",
+				"event: response.output_item.done",
+				`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"call_b","name":"ls","arguments":"{}"}}`,
+				"",
+			},
+			wantCalls: []ToolCall{call("call_a", "cat", `{}`), call("call_b", "ls", `{}`)},
+		},
+		{
+			name: "a stream broken before output_item.done keeps the call",
+			response: []string{
+				"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_cut\",\"name\":\"cat\",\"arguments\":\"\"}}\n\n",
+				"data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\"}\n\n",
+				"data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"\\\"a\\\"}\"}\n\n",
+			},
+			wantCalls: []ToolCall{call("call_cut", "cat", `{"path":"a"}`)},
 		},
 		{
 			name:      "non-stream response object",
