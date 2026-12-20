@@ -167,7 +167,7 @@ type traceFile struct {
 // until the total fits maxTotalBytes, and records the total that remains. The
 // current day's file is never deleted.
 func (s *fileSink) sweep() error {
-	files, err := s.listTraceFiles()
+	files, err := listTraceFiles(s.dir)
 	if err != nil {
 		return err
 	}
@@ -211,8 +211,8 @@ func (s *fileSink) sweep() error {
 }
 
 // listTraceFiles returns regular files named like trace files, oldest first.
-func (s *fileSink) listTraceFiles() ([]traceFile, error) {
-	entries, err := os.ReadDir(s.dir)
+func listTraceFiles(dir string) ([]traceFile, error) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("list trace dir: %w", err)
 	}
@@ -226,7 +226,7 @@ func (s *fileSink) listTraceFiles() ([]traceFile, error) {
 		if errInfo != nil {
 			continue
 		}
-		files = append(files, traceFile{path: filepath.Join(s.dir, entry.Name()), day: day, size: info.Size()})
+		files = append(files, traceFile{path: filepath.Join(dir, entry.Name()), day: day, size: info.Size()})
 	}
 	slices.SortFunc(files, func(a, b traceFile) int { return a.day.Compare(b.day) })
 	return files, nil
