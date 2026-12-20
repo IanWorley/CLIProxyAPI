@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -22,10 +23,31 @@ const (
 	// storedTimePrecision is the precision Postgres keeps for started_at.
 	// Both readers report times at it so their pages and cursors agree.
 	storedTimePrecision = time.Microsecond
+
+	traceDay = 24 * time.Hour
+	// DefaultTraceWindow is how far back a read looks when it names no start.
+	DefaultTraceWindow = traceDay
+	// MaxTraceWindow is the oldest start a read may name. Every read costs
+	// work proportional to the traffic in its window, so the window is capped.
+	MaxTraceWindow = 7 * traceDay
 )
 
+// WindowStart returns the Filter.Since for a read at now: since rounded to
+// the stored precision, or now minus DefaultTraceWindow when since is zero.
+// It rejects a since older than MaxTraceWindow.
+func WindowStart(since, now time.Time) (time.Time, error) {
+	if since.IsZero() {
+		return storedTime(now.Add(-DefaultTraceWindow)), nil
+	}
+	if oldest := now.Add(-MaxTraceWindow); since.Before(oldest) {
+		return time.Time{}, fmt.Errorf("must be within the last %d days (no earlier than %s)",
+			int(MaxTraceWindow/traceDay), oldest.UTC().Format(time.RFC3339))
+	}
+	return storedTime(since), nil
+}
+
 // Filter selects and pages trace rows. Every reader method returns rows
-// newest-first.
+// newest-first and reads only events that started in [Since, Before).
 type Filter struct {
 	// KeyName keeps rows whose request used this client key name; empty keeps all.
 	KeyName string
@@ -33,6 +55,10 @@ type Filter struct {
 	SessionID string
 	// ErrorsOnly keeps failed rows. Each method documents what failed means.
 	ErrorsOnly bool
+	// Since is the inclusive started_at lower bound of the window; zero reads
+	// the whole history. A read costs work proportional to the traffic since
+	// Since, so callers set it with WindowStart. Pages of one listing share it.
+	Since time.Time
 	// Before is an exclusive started_at cursor; zero starts at the newest row.
 	Before time.Time
 	// Limit is the page size: DefaultReadLimit when <= 0, at most MaxReadLimit.
@@ -69,6 +95,9 @@ type SessionSummary struct {
 // (session_id, call_id). A result is a row of its own only when no call has
 // its ids; later results for an already answered call (client retries) are
 // not listed. Entries with an empty session or call id never match.
+//
+// Only calls and results inside the window join, so a result whose call
+// started before Filter.Since is a row of its own with Matched false.
 type ToolCallRow struct {
 	SessionID string `json:"session_id"`
 	CallID    string `json:"call_id"`
@@ -97,13 +126,13 @@ func (r ToolCallRow) anchor() time.Time {
 }
 
 // Reader reads stored trace events back. Every method pages newest-first by
-// started_at and applies Filter.KeyName and Filter.SessionID to the request
-// the row comes from.
+// started_at, reads only events inside the Filter.Since window, and applies
+// Filter.KeyName and Filter.SessionID to the request the row comes from.
 type Reader interface {
 	Source() Source
-	// Sessions orders sessions by their last request. KeyName and SessionID
-	// select the requests that are aggregated; ErrorsOnly keeps sessions with
-	// a failed request; Before applies to LastStartedAt.
+	// Sessions orders sessions by their last request. Since, KeyName, and
+	// SessionID select the requests that are aggregated; ErrorsOnly keeps
+	// sessions with a failed request; Before applies to LastStartedAt.
 	Sessions(ctx context.Context, filter Filter) (Page[SessionSummary], error)
 	// Requests returns events as stored. ErrorsOnly keeps failed requests.
 	Requests(ctx context.Context, filter Filter) (Page[TraceEvent], error)
@@ -113,8 +142,8 @@ type Reader interface {
 	ToolCalls(ctx context.Context, filter Filter) (Page[ToolCallRow], error)
 }
 
-// normalized applies the Limit default and cap and rounds Before to the
-// stored precision.
+// normalized applies the Limit default and cap and rounds Since and Before
+// to the stored precision.
 func (f Filter) normalized() Filter {
 	switch {
 	case f.Limit <= 0:
@@ -122,13 +151,30 @@ func (f Filter) normalized() Filter {
 	case f.Limit > MaxReadLimit:
 		f.Limit = MaxReadLimit
 	}
-	f.Before = storedTime(f.Before)
+	f.Since, f.Before = storedTime(f.Since), storedTime(f.Before)
 	return f
+}
+
+// inWindow reports whether an event that started at t can be read at all.
+func (f Filter) inWindow(t time.Time) bool {
+	return !t.Before(f.Since)
 }
 
 // before reports whether t is older than the cursor.
 func (f Filter) before(t time.Time) bool {
 	return f.Before.IsZero() || t.Before(f.Before)
+}
+
+// pageOf makes the page from rows already sorted newest-first and cut after
+// the limit-th row and its ties. Only a full page has a next page.
+func pageOf[T any](rows []T, limit int, at func(T) time.Time) Page[T] {
+	if rows == nil {
+		rows = []T{}
+	}
+	if len(rows) < limit {
+		return Page[T]{Items: rows}
+	}
+	return Page[T]{Items: rows, NextBefore: at(rows[len(rows)-1])}
 }
 
 // matchesRequest applies the key and session filters to one event.

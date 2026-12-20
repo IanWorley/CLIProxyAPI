@@ -1,10 +1,11 @@
 package trace
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"slices"
@@ -15,21 +16,15 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const (
-	// readChunkBytes is how much of a trace file is read per step from its end.
-	readChunkBytes = 64 * 1024
-	// maxTraceWriteLag bounds how long after StartedAt+LatencyMS an event can
-	// reach its file (queue and sink delay). Lines are in write order, not
-	// started_at order, so a read can stop only once every older line must
-	// have started before the page's oldest row.
-	maxTraceWriteLag = 5 * time.Minute
-)
+// readBufferBytes is the read buffer per trace file.
+const readBufferBytes = 64 * 1024
 
-// fileReader reads the JSONL files the file sink writes. Requests reads from
-// the newest line backward and stops once older lines cannot reach the page.
-// Sessions reads every file, since a session's first request can sit anywhere
-// in the history. ToolCalls reads every file once to learn which ids have a
-// call or a result, then pages like Requests.
+// fileReader reads the JSONL files the file sink writes. Lines are in write
+// order, and an event can be written any time after it started (capture holds
+// a failed attempt until its request ends), so no read can stop early. An
+// event is never written before it starts, though, so only day files dated on
+// or after the UTC day of Filter.Since can hold window events: a read opens
+// exactly those, whole, and keeps memory bounded by the window's traffic.
 type fileReader struct {
 	dir string
 }
@@ -39,14 +34,10 @@ func (r *fileReader) Source() Source { return SourceFile }
 func (r *fileReader) Requests(ctx context.Context, filter Filter) (Page[TraceEvent], error) {
 	filter = filter.normalized()
 	page := newPageCollector(filter.Limit, func(e TraceEvent) time.Time { return e.StartedAt }, compareEventsNewestFirst)
-	err := r.read(ctx, "requests", func(event TraceEvent) bool {
-		if page.closedBefore(latestWrite(event)) {
-			return false
-		}
+	err := r.read(ctx, "requests", filter, func(event TraceEvent) {
 		if filter.matchesRequest(event) && filter.before(event.StartedAt) && (!filter.ErrorsOnly || event.Failed) {
 			page.add(event)
 		}
-		return true
 	})
 	if err != nil {
 		return Page[TraceEvent]{}, err
@@ -57,9 +48,9 @@ func (r *fileReader) Requests(ctx context.Context, filter Filter) (Page[TraceEve
 func (r *fileReader) Sessions(ctx context.Context, filter Filter) (Page[SessionSummary], error) {
 	filter = filter.normalized()
 	sessions := map[string]*SessionSummary{}
-	err := r.read(ctx, "sessions", func(event TraceEvent) bool {
+	err := r.read(ctx, "sessions", filter, func(event TraceEvent) {
 		if event.SessionID == "" || !filter.matchesRequest(event) {
-			return true
+			return
 		}
 		summary := sessions[event.SessionID]
 		if summary == nil {
@@ -84,7 +75,6 @@ func (r *fileReader) Sessions(ctx context.Context, filter Filter) (Page[SessionS
 				summary.ToolCallCount++
 			}
 		}
-		return true
 	})
 	if err != nil {
 		return Page[SessionSummary]{}, err
@@ -139,19 +129,19 @@ type rankedRow struct {
 	ordinal   int
 }
 
-// ToolCalls reads the files twice over one listing. The first pass records
-// which ids have a call and each id's earliest result, so the second pass can
-// build each row as it meets the row's anchor and stop like Requests does.
+// ToolCalls reads the window's files twice over one listing. The first pass
+// records which ids have a call and each id's earliest result, so the second
+// pass can build each row as it meets the row's anchor.
 func (r *fileReader) ToolCalls(ctx context.Context, filter Filter) (Page[ToolCallRow], error) {
 	filter = filter.normalized()
-	files, err := listTraceFiles(r.dir)
+	files, err := r.windowFiles(filter)
 	if err != nil {
 		return Page[ToolCallRow]{}, err
 	}
 	// Only entries with both ids are indexed, so entries without them never match.
 	called := map[toolCallKey]bool{}
 	earliest := map[toolCallKey]resultRef{}
-	err = r.readFiles(ctx, "tool-calls index", files, func(event TraceEvent) bool {
+	err = r.readFiles(ctx, "tool-calls index", files, filter, func(event TraceEvent) {
 		for ordinal, call := range event.ToolCalls {
 			key, ok := keyOf(event, call)
 			if !ok {
@@ -166,19 +156,15 @@ func (r *fileReader) ToolCalls(ctx context.Context, filter Filter) (Page[ToolCal
 				earliest[key] = ref
 			}
 		}
-		return true
 	})
 	if err != nil {
 		return Page[ToolCallRow]{}, err
 	}
 
 	page := newPageCollector(filter.Limit, func(r rankedRow) time.Time { return r.anchor() }, compareRowsNewestFirst)
-	err = r.readFiles(ctx, "tool-calls", files, func(event TraceEvent) bool {
-		if page.closedBefore(latestWrite(event)) {
-			return false
-		}
+	err = r.readFiles(ctx, "tool-calls", files, filter, func(event TraceEvent) {
 		if !filter.matchesRequest(event) || !filter.before(event.StartedAt) {
-			return true
+			return
 		}
 		for ordinal, call := range event.ToolCalls {
 			key, _ := keyOf(event, call)
@@ -212,7 +198,6 @@ func (r *fileReader) ToolCalls(ctx context.Context, filter Filter) (Page[ToolCal
 				page.add(row)
 			}
 		}
-		return true
 	})
 	if err != nil {
 		return Page[ToolCallRow]{}, err
@@ -225,18 +210,22 @@ func (r *fileReader) ToolCalls(ctx context.Context, filter Filter) (Page[ToolCal
 	return Page[ToolCallRow]{Items: rows, NextBefore: ranked.NextBefore}, nil
 }
 
-// latestWrite is the latest time the event's line can have been written. Any
-// line written before it started no later than this.
-func latestWrite(event TraceEvent) time.Time {
-	return event.StartedAt.Add(time.Duration(event.LatencyMS)*time.Millisecond + maxTraceWriteLag)
-}
-
-func (r *fileReader) read(ctx context.Context, operation string, fn func(TraceEvent) bool) error {
-	files, err := listTraceFiles(r.dir)
+func (r *fileReader) read(ctx context.Context, operation string, filter Filter, fn func(TraceEvent)) error {
+	files, err := r.windowFiles(filter)
 	if err != nil {
 		return err
 	}
-	return r.readFiles(ctx, operation, files, fn)
+	return r.readFiles(ctx, operation, files, filter, fn)
+}
+
+// windowFiles lists the day files that can hold events of filter's window.
+func (r *fileReader) windowFiles(filter Filter) ([]traceFile, error) {
+	files, err := listTraceFiles(r.dir)
+	if err != nil {
+		return nil, err
+	}
+	sinceDay := filter.Since.UTC().Truncate(traceDay)
+	return slices.DeleteFunc(files, func(file traceFile) bool { return file.day.Before(sinceDay) }), nil
 }
 
 // readStats counts what one read touched, so a slow read can be explained.
@@ -246,9 +235,9 @@ type readStats struct {
 	malformed int
 }
 
-// readFiles calls fn with each event of files, the last written first, until
-// fn returns false. A malformed line is skipped and counted, never fatal.
-func (r *fileReader) readFiles(ctx context.Context, operation string, files []traceFile, fn func(TraceEvent) bool) error {
+// readFiles calls fn with each event of files that is inside filter's
+// window. A malformed line is skipped and counted, never fatal.
+func (r *fileReader) readFiles(ctx context.Context, operation string, files []traceFile, filter Filter, fn func(TraceEvent)) error {
 	var stats readStats
 	// Counts go in the message: the log formatter prints only known fields.
 	defer func() {
@@ -258,16 +247,16 @@ func (r *fileReader) readFiles(ctx context.Context, operation string, files []tr
 		}
 		log.Debugf("trace reader %s read %d files, %d bytes", operation, stats.files, stats.bytes)
 	}()
-	for i := len(files) - 1; i >= 0; i-- {
-		stopped := false
-		err := eachLineBackward(ctx, files[i], &stats, func(line []byte) bool {
+	for _, file := range files {
+		err := eachLine(ctx, file, &stats, func(line []byte) {
 			event, ok := decodeEvent(line)
 			if !ok {
 				stats.malformed++
-				return true
+				return
 			}
-			stopped = !fn(event)
-			return !stopped
+			if filter.inWindow(event.StartedAt) {
+				fn(event)
+			}
 		})
 		if errors.Is(err, fs.ErrNotExist) {
 			// Retention deleted the file after it was listed.
@@ -276,18 +265,14 @@ func (r *fileReader) readFiles(ctx context.Context, operation string, files []tr
 		if err != nil {
 			return err
 		}
-		if stopped {
-			return nil
-		}
 	}
 	return nil
 }
 
-// eachLineBackward calls fn with each complete line of file up to its listed
-// size, the last line first, until fn returns false. Bytes after the last
-// newline belong to a line still being written and are skipped. fn must not
-// keep the line.
-func eachLineBackward(ctx context.Context, file traceFile, stats *readStats, fn func(line []byte) bool) error {
+// eachLine calls fn with each complete line of file up to its listed size.
+// Bytes after the last newline belong to a line still being written and are
+// skipped.
+func eachLine(ctx context.Context, file traceFile, stats *readStats, fn func(line []byte)) error {
 	f, err := os.Open(file.path)
 	if err != nil {
 		return err
@@ -298,42 +283,23 @@ func eachLineBackward(ctx context.Context, file traceFile, stats *readStats, fn 
 		}
 	}()
 	stats.files++
-	chunk := make([]byte, readChunkBytes)
-	var carry []byte
-	end := file.size
-	partialSkipped := false
-	for end > 0 {
+	reader := bufio.NewReaderSize(io.LimitReader(f, file.size), readBufferBytes)
+	for {
 		if errCtx := ctx.Err(); errCtx != nil {
 			return errCtx
 		}
-		n := min(int64(readChunkBytes), end)
-		end -= n
-		if _, errRead := f.ReadAt(chunk[:n], end); errRead != nil {
+		line, errRead := reader.ReadBytes('\n')
+		stats.bytes += int64(len(line))
+		if errRead == io.EOF {
+			return nil
+		}
+		if errRead != nil {
 			return fmt.Errorf("read trace file: %w", errRead)
 		}
-		stats.bytes += n
-		data := append(append(make([]byte, 0, int(n)+len(carry)), chunk[:n]...), carry...)
-		for {
-			newline := bytes.LastIndexByte(data, '\n')
-			if newline < 0 {
-				break
-			}
-			line := data[newline+1:]
-			data = data[:newline]
-			if !partialSkipped {
-				partialSkipped = true
-				continue
-			}
-			if len(line) > 0 && !fn(line) {
-				return nil
-			}
+		if len(line) > 1 {
+			fn(line[:len(line)-1])
 		}
-		carry = data
 	}
-	if partialSkipped && len(carry) > 0 {
-		fn(carry)
-	}
-	return nil
 }
 
 func decodeEvent(line []byte) (TraceEvent, bool) {
@@ -348,14 +314,19 @@ func decodeEvent(line []byte) (TraceEvent, bool) {
 	return event, true
 }
 
-// pageCollector gathers one page's candidates while lines are read newest
-// written first, and tracks the newest limit times seen so far.
+// pageCollector keeps the rows, arriving in any order, that can still make
+// one page: the newest limit rows and every row that ties with the oldest of
+// them. It trims when it holds twice what it kept at the last trim, so it
+// never holds more than twice the page.
 type pageCollector[T any] struct {
 	limit   int
 	at      func(T) time.Time
 	compare func(a, b T) int
 	items   []T
-	newest  []time.Time
+	// floor is the page's oldest time at the last trim; an older row can
+	// never make the page.
+	floor time.Time
+	kept  int
 }
 
 func newPageCollector[T any](limit int, at func(T) time.Time, compare func(a, b T) int) *pageCollector[T] {
@@ -363,35 +334,34 @@ func newPageCollector[T any](limit int, at func(T) time.Time, compare func(a, b 
 }
 
 func (c *pageCollector[T]) add(item T) {
+	if c.at(item).Before(c.floor) {
+		return
+	}
 	c.items = append(c.items, item)
-	at := c.at(item)
-	i, _ := slices.BinarySearchFunc(c.newest, at, func(have, want time.Time) int { return want.Compare(have) })
-	if i < c.limit {
-		c.newest = slices.Insert(c.newest, i, at)
-		c.newest = c.newest[:min(len(c.newest), c.limit)]
+	if len(c.items) >= 2*max(c.limit, c.kept) {
+		c.trim()
 	}
 }
 
-// closedBefore reports that a full page's oldest row is newer than
-// startedBy, so no row that started by then can join the page, not even as
-// a tie.
-func (c *pageCollector[T]) closedBefore(startedBy time.Time) bool {
-	return len(c.newest) == c.limit && c.newest[c.limit-1].After(startedBy)
-}
-
-// page sorts the candidates newest-first and cuts the page after the limit-th
-// row and every row that shares its time.
-func (c *pageCollector[T]) page() Page[T] {
+// trim sorts the rows newest-first and drops those after the limit-th row
+// and every row that shares its time.
+func (c *pageCollector[T]) trim() {
 	slices.SortFunc(c.items, c.compare)
 	if len(c.items) < c.limit {
-		return Page[T]{Items: c.items}
+		return
 	}
-	last := c.at(c.items[c.limit-1])
+	c.floor = c.at(c.items[c.limit-1])
 	end := c.limit
-	for end < len(c.items) && c.at(c.items[end]).Equal(last) {
+	for end < len(c.items) && c.at(c.items[end]).Equal(c.floor) {
 		end++
 	}
-	return Page[T]{Items: c.items[:end], NextBefore: last}
+	clear(c.items[end:])
+	c.items, c.kept = c.items[:end], end
+}
+
+func (c *pageCollector[T]) page() Page[T] {
+	c.trim()
+	return pageOf(c.items, c.limit, c.at)
 }
 
 func compareEventsNewestFirst(a, b TraceEvent) int {

@@ -84,7 +84,7 @@ func TestFileReaderRequestsPagesNewestFirstAcrossDayFiles(t *testing.T) {
 	}
 }
 
-func TestFileReaderRequestsStopsBeforeOlderFiles(t *testing.T) {
+func TestFileReaderNeverOpensFilesBeforeTheWindow(t *testing.T) {
 	dir := threeDays(t)
 	// Opening either older file fails the read, so a pass proves they were never opened.
 	for day := range 2 {
@@ -92,12 +92,89 @@ func TestFileReaderRequestsStopsBeforeOlderFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	page, err := (&fileReader{dir: dir}).Requests(context.Background(), Filter{Limit: 2})
+	reader := &fileReader{dir: dir}
+	// The window starts at r7, an hour into the newest day.
+	filter := Filter{Since: readerT0.Add(49 * time.Hour)}
+	requests, err := reader.Requests(context.Background(), filter)
 	if err != nil {
-		t.Fatalf("read opened an older file: %v", err)
+		t.Fatalf("requests opened an older file: %v", err)
 	}
-	if got := requestIDs(page.Items); !reflect.DeepEqual(got, []string{"r8", "r7"}) {
-		t.Fatalf("items = %v", got)
+	if got := requestIDs(requests.Items); !reflect.DeepEqual(got, []string{"r8", "r7"}) {
+		t.Fatalf("items = %v, want [r8 r7]", got)
+	}
+	if _, err = reader.Sessions(context.Background(), filter); err != nil {
+		t.Fatalf("sessions opened an older file: %v", err)
+	}
+	if _, err = reader.ToolCalls(context.Background(), filter); err != nil {
+		t.Fatalf("tool calls opened an older file: %v", err)
+	}
+}
+
+func TestFileReaderReadsOnlyEventsInsideTheWindow(t *testing.T) {
+	dir := t.TempDir()
+	writeTraceDay(t, dir, readerT0.Format(traceFileDayLayout), toolCallJoinEvents(), "")
+	reader := &fileReader{dir: dir}
+	// r1, which made call_1 and call_err, started before the window.
+	filter := Filter{Since: readerT0.Add(500 * time.Millisecond), SessionID: "sess-a"}
+
+	requests, err := reader.Requests(context.Background(), filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := requestIDs(requests.Items); !reflect.DeepEqual(got, []string{"r-failed", "r3", "r2"}) {
+		t.Errorf("requests = %v, want [r-failed r3 r2]", got)
+	}
+
+	sessions, err := reader.Sessions(context.Background(), filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions.Items) != 1 {
+		t.Fatalf("sessions = %+v, want sess-a only", sessions.Items)
+	}
+	got := sessions.Items[0]
+	if !got.FirstStartedAt.Equal(readerT0.Add(time.Second)) || got.RequestCount != 3 || got.ToolCallCount != 1 {
+		t.Errorf("sess-a = %+v, want first r2, 3 requests, 1 tool call", got)
+	}
+
+	toolCalls, err := reader.ToolCalls(context.Background(), filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type rowKey struct {
+		callID, callRequest, resultRequest string
+		matched                            bool
+	}
+	var rows []rowKey
+	for _, row := range toolCalls.Items {
+		rows = append(rows, rowKey{row.CallID, row.CallRequestID, row.ResultRequestID, row.Matched})
+	}
+	// Without their call in the window, both results of call_1 are rows of their own.
+	want := []rowKey{{"call_lost", "r-failed", "", false}, {"call_1", "", "r3", false}, {"call_1", "", "r2", false}, {"call_err", "", "r2", false}}
+	if !reflect.DeepEqual(rows, want) {
+		t.Errorf("tool calls = %+v\nwant %+v", rows, want)
+	}
+}
+
+func TestPageCollectorHoldsAtMostTwiceAPage(t *testing.T) {
+	const limit = 3
+	at := func(t time.Time) time.Time { return t }
+	collector := newPageCollector(limit, at, func(a, b time.Time) int { return b.Compare(a) })
+	most := 0
+	// Oldest first, the worst order: every row is newer than the page so far.
+	for i := range 1000 {
+		collector.add(readerT0.Add(time.Duration(i) * time.Second))
+		most = max(most, len(collector.items))
+	}
+	// Two rows tie with the page's oldest row and both stay.
+	collector.add(readerT0.Add(997 * time.Second))
+	if most > 2*limit {
+		t.Errorf("collector held %d rows, want at most %d", most, 2*limit)
+	}
+	page := collector.page()
+	want := []time.Time{readerT0.Add(999 * time.Second), readerT0.Add(998 * time.Second), readerT0.Add(997 * time.Second), readerT0.Add(997 * time.Second)}
+	if !reflect.DeepEqual(page.Items, want) || !page.NextBefore.Equal(want[2]) {
+		t.Errorf("page = %v next %v, want %v next %v", page.Items, page.NextBefore, want, want[2])
 	}
 }
 
@@ -117,6 +194,26 @@ func TestFileReaderRequestsOrdersByStartNotWriteOrder(t *testing.T) {
 	}
 	if got := requestIDs(page.Items); !reflect.DeepEqual(got, []string{"short"}) {
 		t.Fatalf("items = %v, want [short]", got)
+	}
+}
+
+func TestFileReaderRequestsPagesEventsWrittenLongAfterTheyFinished(t *testing.T) {
+	dir := t.TempDir()
+	b := readerEvent("B", "s", readerT0.Add(4*time.Minute))
+	// A finished after a second but a retry held its record until after B was written.
+	a := readerEvent("A", "s", readerT0.Add(-10*time.Minute))
+	a.LatencyMS = time.Second.Milliseconds()
+	c := readerEvent("C", "s", readerT0)
+	c.LatencyMS = (6 * time.Minute).Milliseconds()
+	writeTraceDay(t, dir, readerT0.Format(traceFileDayLayout), []TraceEvent{b, a, c}, "")
+
+	var pages [][]string
+	for _, page := range readAllPages(t, (&fileReader{dir: dir}).Requests, Filter{Limit: 1}) {
+		pages = append(pages, requestIDs(page.Items))
+	}
+	want := [][]string{{"B"}, {"C"}, {"A"}, {}}
+	if !reflect.DeepEqual(pages, want) {
+		t.Fatalf("pages = %v, want %v", pages, want)
 	}
 }
 
