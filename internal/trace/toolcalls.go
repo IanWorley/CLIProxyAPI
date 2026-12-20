@@ -259,17 +259,26 @@ const (
 	responsesOutputItemDone = "response.output_item.done"
 	responsesCallOutputTail = "_call_output"
 	responsesCallTail       = "_call"
+	responsesAssistantRole  = "assistant"
 )
 
 // openAIResponsesResults records the outputs in the trailing run of call and
 // output items. Responses input has no per-turn wrapper, and clients send
 // parallel calls either grouped or interleaved with their outputs, so a call
-// item cannot mark a turn. The run ends at any other item, such as reasoning
-// or a message.
+// item cannot mark a turn. The run ends at the latest model-authored item
+// that is not a call: reasoning or an assistant message. User, system, and
+// developer messages do not end it, because a user can steer while tools
+// finish.
 func openAIResponsesResults(body []byte) []ToolCall {
 	endsToolRun := func(item ojson.Result) bool {
 		itemType := item.Get("type").String()
-		return !strings.HasSuffix(itemType, responsesCallTail) && !strings.HasSuffix(itemType, responsesCallOutputTail)
+		if strings.HasSuffix(itemType, responsesCallTail) || strings.HasSuffix(itemType, responsesCallOutputTail) {
+			return false
+		}
+		if role := item.Get("role").String(); role != "" {
+			return role == responsesAssistantRole
+		}
+		return true
 	}
 	return resultsAfter(ojson.GetBytesNoCopy(body, "input"), endsToolRun, func(item ojson.Result, results []ToolCall) []ToolCall {
 		if !strings.HasSuffix(item.Get("type").String(), responsesCallOutputTail) {

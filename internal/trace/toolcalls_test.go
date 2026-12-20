@@ -171,6 +171,27 @@ func TestOpenAIResponsesParser(t *testing.T) {
 			wantResults: []ToolCall{result("call_new")},
 		},
 		{
+			// A user can steer while tools finish; that message is not a model turn.
+			name: "a user message after the outputs keeps them",
+			request: `{"input":[` +
+				`{"type":"reasoning","summary":[]},` +
+				`{"type":"function_call","call_id":"call_a","name":"cat","arguments":"{}"},` +
+				`{"type":"function_call_output","call_id":"call_a","output":"x"},` +
+				`{"type":"message","role":"user","content":[{"type":"input_text","text":"also check b"}]}]}`,
+			wantResults: []ToolCall{result("call_a")},
+		},
+		{
+			name: "user steering between parallel outputs keeps every output",
+			request: `{"input":[` +
+				`{"type":"reasoning","summary":[]},` +
+				`{"type":"function_call","call_id":"call_a","name":"cat","arguments":"{}"},` +
+				`{"type":"function_call_output","call_id":"call_a","output":"x"},` +
+				`{"role":"user","content":"keep going"},` +
+				`{"type":"function_call","call_id":"call_b","name":"cat","arguments":"{}"},` +
+				`{"type":"function_call_output","call_id":"call_b","output":"y"}]}`,
+			wantResults: []ToolCall{result("call_a"), result("call_b")},
+		},
+		{
 			name:    "string input carries no results",
 			request: `{"input":"hello"}`,
 		},
