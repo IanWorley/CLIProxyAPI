@@ -24,8 +24,8 @@ var sseDataPrefix = []byte("data:")
 // toolCallParser reads tool activity for one client protocol.
 type toolCallParser struct {
 	// requestResults returns the tool results a request body sends for the
-	// first time: those after the latest model-authored entry. Older results
-	// are replayed history and were recorded by an earlier request.
+	// first time: those after the latest turn boundary. Older results are
+	// replayed history and were recorded by an earlier request.
 	requestResults func(body []byte) []ToolCall
 	// responseEvent folds one response JSON object (a whole non-stream body or
 	// one stream event) into the calls seen so far.
