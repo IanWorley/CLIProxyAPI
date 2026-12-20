@@ -75,6 +75,9 @@ func (s *Service) Run(ctx context.Context) error {
 			log.Errorf("service shutdown returned error: %v", errShutdown)
 		}
 	}()
+	if errTraces := startTraces(cfg); errTraces != nil {
+		return errTraces
+	}
 
 	if !homeEnabled {
 		if errEnsureAuthDir := s.ensureAuthDir(); errEnsureAuthDir != nil {
@@ -428,6 +431,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		s.shutdownAntigravitySnapshotTracking()
 		helps.RetireProxyPoolPublisher(s.proxyPoolPublisher)
 		usage.StopDefault()
+		stopTraces()
 	})
 	return errors.Join(refreshErr, shutdownErr)
 }
