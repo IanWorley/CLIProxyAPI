@@ -250,13 +250,13 @@ type readStats struct {
 // fn returns false. A malformed line is skipped and counted, never fatal.
 func (r *fileReader) readFiles(ctx context.Context, operation string, files []traceFile, fn func(TraceEvent) bool) error {
 	var stats readStats
+	// Counts go in the message: the log formatter prints only known fields.
 	defer func() {
-		fields := log.Fields{"operation": operation, "files_read": stats.files, "bytes_read": stats.bytes}
 		if stats.malformed > 0 {
-			log.WithFields(fields).WithField("malformed_lines", stats.malformed).Warn("trace reader skipped malformed lines")
+			log.Warnf("trace reader %s skipped %d malformed lines (read %d files, %d bytes)", operation, stats.malformed, stats.files, stats.bytes)
 			return
 		}
-		log.WithFields(fields).Debug("trace reader finished")
+		log.Debugf("trace reader %s read %d files, %d bytes", operation, stats.files, stats.bytes)
 	}()
 	for i := len(files) - 1; i >= 0; i-- {
 		stopped := false
