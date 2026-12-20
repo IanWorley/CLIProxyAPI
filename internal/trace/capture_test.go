@@ -42,7 +42,7 @@ func emitted(q *queue) []TraceEvent {
 }
 
 func beginClaudeTurn() context.Context {
-	ctx := BeginCapture(context.Background(), "claude", []byte(claudeToolResultRequest))
+	ctx := BeginCapture(context.Background(), "claude", "claude", []byte(claudeToolResultRequest))
 	ObserveResponse(ctx, []byte(claudeToolUseResponse))
 	return ctx
 }
@@ -161,7 +161,7 @@ func TestCaptureAttachesToolCallsToTheLastFailedRecordWhenNoneSucceed(t *testing
 // incomplete stream as a failure, and the call must still be recorded.
 func TestCaptureKeepsCallsOfAnIncompleteStream(t *testing.T) {
 	q := useQueue(t)
-	ctx := BeginCapture(context.Background(), "openai", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+	ctx := BeginCapture(context.Background(), "openai", "openai", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
 	ObserveResponse(ctx, []byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_sent","function":{"name":"f","arguments":"{}"}}]}}]}`))
 	usagePlugin{queue: q}.HandleUsage(ctx, failedRecord("r1", http.StatusBadGateway))
 	FinishCapture(ctx)
@@ -175,7 +175,7 @@ func TestCaptureKeepsCallsOfAnIncompleteStream(t *testing.T) {
 func TestCaptureReleasesPendingRecordWhenClientDisconnects(t *testing.T) {
 	q := useQueue(t)
 	// A stream that sent part of a call before the client went away.
-	ctx := BeginCapture(context.Background(), "openai", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+	ctx := BeginCapture(context.Background(), "openai", "openai", []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
 	ObserveResponse(ctx, []byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_cut","function":{"name":"f","arguments":"{\"a\""}}]}}]}`))
 	usagePlugin{queue: q}.HandleUsage(ctx, coreusage.Record{RequestID: "r1"})
 
@@ -202,7 +202,7 @@ func TestRecordWithoutCaptureStillEmits(t *testing.T) {
 func TestNestedUnknownProtocolDoesNotJoinOuterCapture(t *testing.T) {
 	q := useQueue(t)
 	outer := beginClaudeTurn()
-	inner := BeginCapture(outer, "openai-image", nil)
+	inner := BeginCapture(outer, "openai-image", "openai-image", nil)
 	usagePlugin{queue: q}.HandleUsage(inner, coreusage.Record{RequestID: "inner"})
 	got := emitted(q)
 	if len(got) != 1 || got[0].ClientProtocol != "" || len(got[0].ToolCalls) != 0 {
@@ -218,14 +218,14 @@ func TestHooksAreFreeWhenTracesAreOff(t *testing.T) {
 	body := []byte(claudeToolResultRequest)
 	chunk := []byte(claudeToolUseResponse)
 	allocs := testing.AllocsPerRun(100, func() {
-		traced := BeginCapture(ctx, "claude", body)
+		traced := BeginCapture(ctx, "claude", "claude", body)
 		ObserveResponse(traced, chunk)
 		FinishCapture(traced)
 	})
 	if allocs != 0 {
 		t.Fatalf("disabled hooks allocated %v times per request", allocs)
 	}
-	if BeginCapture(ctx, "claude", body) != ctx {
+	if BeginCapture(ctx, "claude", "claude", body) != ctx {
 		t.Fatal("disabled BeginCapture changed the context")
 	}
 }
@@ -236,7 +236,7 @@ func BenchmarkHooksDisabled(b *testing.B) {
 	chunk := []byte(claudeToolUseResponse)
 	b.ReportAllocs()
 	for b.Loop() {
-		traced := BeginCapture(ctx, "claude", body)
+		traced := BeginCapture(ctx, "claude", "claude", body)
 		ObserveResponse(traced, chunk)
 		FinishCapture(traced)
 	}
@@ -308,10 +308,30 @@ func BenchmarkCaptureEnabled(b *testing.B) {
 	chunk := []byte(claudeToolUseResponse)
 	b.ReportAllocs()
 	for b.Loop() {
-		ctx := BeginCapture(context.Background(), "claude", body)
+		ctx := BeginCapture(context.Background(), "claude", "claude", body)
 		ObserveResponse(ctx, chunk)
 		plugin.HandleUsage(ctx, coreusage.Record{RequestID: "r"})
 		FinishCapture(ctx)
 		<-q.events
+	}
+}
+
+// An SDK or plugin execution may enter in one protocol and answer in another:
+// results come from the request in the entry protocol, calls from the
+// response in the exit protocol.
+func TestCaptureReadsTheResponseInItsOwnProtocol(t *testing.T) {
+	q := useQueue(t)
+	openAIToolResultRequest := `{"messages":[{"role":"assistant","tool_calls":[{"id":"call_prev"}]},{"role":"tool","tool_call_id":"call_prev"}]}`
+	ctx := BeginCapture(context.Background(), "openai", "claude", []byte(openAIToolResultRequest))
+	ObserveResponse(ctx, []byte(claudeToolUseResponse))
+	usagePlugin{queue: q}.HandleUsage(ctx, coreusage.Record{RequestID: "r1"})
+	FinishCapture(ctx)
+
+	got := emitted(q)
+	if len(got) != 1 || !sameToolCalls(got[0].ToolCalls, claudeTurnToolCalls) {
+		t.Fatalf("events = %+v, want one event with the OpenAI result and the Claude call", got)
+	}
+	if got[0].ClientProtocol != ClientProtocolOpenAIChat {
+		t.Fatalf("protocol = %q, want the entry protocol", got[0].ClientProtocol)
 	}
 }

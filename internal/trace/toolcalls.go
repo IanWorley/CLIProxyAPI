@@ -43,7 +43,9 @@ var toolCallParsers = map[ClientProtocol]toolCallParser{
 
 // responseReader feeds response bytes to a protocol parser. Bare JSON chunks
 // parse directly; SSE text is split into lines, keeping only the partial last
-// line between chunks.
+// line between chunks. Some producers (the native Codex stream) send one whole
+// SSE line per chunk with no newline and add the framing after the hook, so a
+// chunk end can also end a line; settlePartial decides that.
 type responseReader struct {
 	parser   toolCallParser
 	calls    callAccumulator
@@ -66,6 +68,7 @@ func (r *responseReader) observe(chunk []byte) {
 		newline := bytes.IndexByte(chunk, '\n')
 		if newline < 0 {
 			r.holdPartial(chunk)
+			r.settlePartial()
 			return
 		}
 		if r.skipping {
@@ -91,6 +94,35 @@ func (r *responseReader) holdPartial(fragment []byte) {
 		return
 	}
 	r.partial = append(r.partial, fragment...)
+}
+
+// settlePartial runs when a chunk ends mid-line. A held data line whose JSON
+// object is already complete is parsed now. A held line that can no longer
+// become an object data line (event:, id:, a comment, data: [DONE]) is dropped
+// so it never prefixes the next chunk's line. Anything else may be a fragment
+// and waits for more bytes.
+func (r *responseReader) settlePartial() {
+	if r.skipping || len(r.partial) == 0 {
+		return
+	}
+	held := bytes.TrimSpace(r.partial)
+	payload, isData := bytes.CutPrefix(held, sseDataPrefix)
+	if !isData {
+		if !bytes.HasPrefix(sseDataPrefix, held) {
+			r.partial = r.partial[:0]
+		}
+		return
+	}
+	payload = bytes.TrimSpace(payload)
+	switch {
+	case len(payload) == 0:
+		return
+	case payload[0] != '{':
+		r.partial = r.partial[:0]
+	case ojson.ValidBytes(payload):
+		r.event(payload)
+		r.partial = r.partial[:0]
+	}
 }
 
 func (r *responseReader) line(line []byte) {
@@ -230,7 +262,13 @@ func openAIChatResults(body []byte) []ToolCall {
 }
 
 func openAIChatEvent(calls *callAccumulator, event ojson.Result) {
-	event.Get("choices").ForEach(func(choiceIndex, choice ojson.Result) bool {
+	event.Get("choices").ForEach(func(position, choice ojson.Result) bool {
+		// With n > 1 a stream chunk may carry one choice at position 0, so the
+		// declared index is what ties a choice's deltas together.
+		choiceIndex := choice.Get("index")
+		if !choiceIndex.Exists() {
+			choiceIndex = position
+		}
 		toolCalls := choice.Get("delta.tool_calls")
 		if !toolCalls.IsArray() {
 			toolCalls = choice.Get("message.tool_calls")
@@ -238,11 +276,11 @@ func openAIChatEvent(calls *callAccumulator, event ojson.Result) {
 		if !toolCalls.IsArray() {
 			return true
 		}
-		toolCalls.ForEach(func(position, toolCall ojson.Result) bool {
+		toolCalls.ForEach(func(callPosition, toolCall ojson.Result) bool {
 			// Stream deltas carry an index; a non-stream message lists calls in order.
 			index := toolCall.Get("index")
 			if !index.Exists() {
-				index = position
+				index = callPosition
 			}
 			call := calls.call(choiceIndex.String() + "/" + index.String())
 			call.setIdentity(toolCall.Get("id").String(), toolCall.Get("function.name").String())
@@ -256,10 +294,12 @@ func openAIChatEvent(calls *callAccumulator, event ojson.Result) {
 // OpenAI Responses.
 
 const (
-	responsesOutputItemDone = "response.output_item.done"
-	responsesCallOutputTail = "_call_output"
-	responsesCallTail       = "_call"
-	responsesAssistantRole  = "assistant"
+	responsesOutputItemAdded = "response.output_item.added"
+	responsesOutputItemDone  = "response.output_item.done"
+	responsesArgumentsDelta  = "response.function_call_arguments.delta"
+	responsesCallOutputTail  = "_call_output"
+	responsesCallTail        = "_call"
+	responsesAssistantRole   = "assistant"
 )
 
 // openAIResponsesResults records the outputs in the trailing run of call and
@@ -288,21 +328,34 @@ func openAIResponsesResults(body []byte) []ToolCall {
 	})
 }
 
+// openAIResponsesEvent keys each call by its output index. A stream builds the
+// call from output_item.added and its argument deltas, so a stream that breaks
+// before output_item.done still keeps it; the done item then replaces the
+// arguments with the final text. Custom tool input deltas are raw text, not
+// the JSON string Arguments holds, so that input arrives only with done.
 func openAIResponsesEvent(calls *callAccumulator, event ojson.Result) {
 	switch event.Get("type").String() {
+	case responsesOutputItemAdded:
+		openAIResponsesItem(calls, event.Get("output_index").String(), event.Get("item"), false)
+	case responsesArgumentsDelta:
+		if call := calls.lookup(event.Get("output_index").String()); call != nil {
+			call.appendArgs(event.Get("delta").String())
+		}
 	case responsesOutputItemDone:
-		openAIResponsesItem(calls, event.Get("item"))
+		openAIResponsesItem(calls, event.Get("output_index").String(), event.Get("item"), true)
 	case "":
 		// A non-stream body is the response object itself. Stream events always
 		// carry a type, so "response.completed" never double-counts calls.
-		event.Get("output").ForEach(func(_, item ojson.Result) bool {
-			openAIResponsesItem(calls, item)
+		event.Get("output").ForEach(func(position, item ojson.Result) bool {
+			openAIResponsesItem(calls, position.String(), item, true)
 			return true
 		})
 	}
 }
 
-func openAIResponsesItem(calls *callAccumulator, item ojson.Result) {
+// openAIResponsesItem records a call item under key. With complete set, the
+// item's arguments are final and replace any streamed so far.
+func openAIResponsesItem(calls *callAccumulator, key string, item ojson.Result, complete bool) {
 	var args string
 	switch item.Get("type").String() {
 	case "function_call":
@@ -313,15 +366,11 @@ func openAIResponsesItem(calls *callAccumulator, item ojson.Result) {
 	default:
 		return
 	}
-	callID := item.Get("call_id").String()
-	var call *partialCall
-	if callID == "" {
-		call = calls.next()
-	} else {
-		call = calls.call(callID)
+	call := calls.call(key)
+	call.setIdentity(item.Get("call_id").String(), item.Get("name").String())
+	if complete {
+		call.setArgs(args)
 	}
-	call.setIdentity(callID, item.Get("name").String())
-	call.setArgs(args)
 }
 
 // Claude Messages.
