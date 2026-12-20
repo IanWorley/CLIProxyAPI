@@ -1,6 +1,7 @@
 package cliproxy
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -28,4 +29,21 @@ func stopTraces() {
 	if err := trace.Stop(); err != nil {
 		log.WithError(err).Error("failed to stop trace sinks")
 	}
+}
+
+// usageDispatcher is the part of the usage manager that shutdown drains.
+type usageDispatcher interface {
+	Stop()
+	Wait(context.Context) error
+}
+
+// stopUsageThenTraces stops usage delivery and waits, bounded by ctx, until
+// records already published reach every plugin, the trace plugin among them,
+// so their events are queued before closeTraces writes and closes the sinks.
+func stopUsageThenTraces(ctx context.Context, usageManager usageDispatcher, closeTraces func()) {
+	usageManager.Stop()
+	if err := usageManager.Wait(ctx); err != nil {
+		log.WithError(err).Warn("usage records were still dispatching when the trace sinks closed")
+	}
+	closeTraces()
 }

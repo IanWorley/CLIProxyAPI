@@ -430,8 +430,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 		s.shutdownAntigravitySnapshotTracking()
 		helps.RetireProxyPoolPublisher(s.proxyPoolPublisher)
-		usage.StopDefault()
-		stopTraces()
+		stopUsageThenTraces(ctx, usage.DefaultManager(), stopTraces)
 	})
 	return errors.Join(refreshErr, shutdownErr)
 }
