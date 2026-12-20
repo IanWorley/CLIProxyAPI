@@ -78,6 +78,12 @@ type captureKey struct{}
 // the finish emits at once and takes the tool calls only if no Record has.
 // Every Record emits exactly once. Nothing outside ctx references a capture,
 // so a half that never arrives leaves nothing behind.
+//
+// Known limit: with a retry, a failed attempt's Record can arrive before the
+// finish and the successful attempt's Record after it. The tool calls then go
+// to the failed attempt. Waiting longer would need a timer or could strand a
+// Record, so this is accepted; readers still pair calls and results by
+// (session_id, call_id).
 type capture struct {
 	queue    *queue
 	protocol ClientProtocol
