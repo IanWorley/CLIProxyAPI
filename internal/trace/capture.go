@@ -52,11 +52,13 @@ func Start(cfg config.TracesConfig, logsDir string) error {
 	q.start()
 	coreusage.RegisterNamedPlugin(usagePluginName, usagePlugin{queue: q})
 	active.Store(q)
+	setActiveReader(readerFor(sinks))
 	return nil
 }
 
 // Stop writes queued events and closes the sinks.
 func Stop() error {
+	setActiveReader(nil)
 	q := active.Swap(nil)
 	if q == nil {
 		return nil
