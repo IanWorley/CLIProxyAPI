@@ -188,14 +188,14 @@ func TestEventFromRecordMapping(t *testing.T) {
 	startedAt := time.Date(2026, 12, 19, 18, 0, 0, 0, time.FixedZone("CDT", -5*60*60))
 	ctx := logging.WithClientRequestMetadata(context.Background(), logging.ClientRequestMetadata{UserAgent: "claude-cli/1.0.83 (external, cli)"})
 	record := coreusage.Record{
-		RequestID: "r1", SessionID: "s1", ParentSessionID: "p1", KeyName: "laptop", Provider: "openai-compatibility",
+		RequestID: "r1", SessionID: "header:0193B3B3-44C5-42F7-8338-D1D8CEEA7023", ParentSessionID: "6dfab805-7885-4fc9-9323-99ee615ec998", KeyName: "laptop", Provider: "openai-compatibility",
 		Model: "gpt-6-luna", Alias: "sonnet", ResponseModel: "gpt-6-luna-2026-11",
 		Detail:  coreusage.Detail{InputTokens: 10, OutputTokens: 5, CachedTokens: 2, ReasoningTokens: 3},
 		Latency: 1500 * time.Millisecond, TTFT: 250 * time.Millisecond, RequestedAt: startedAt,
 	}
 	event := eventFromRecord(ctx, record, ClientProtocolClaude)
 	want := TraceEvent{
-		RequestID: "r1", SessionID: "s1", ParentSessionID: "p1", KeyName: "laptop", ClientApp: "claude-cli",
+		RequestID: "r1", SessionID: "0193b3b3-44c5-42f7-8338-d1d8ceea7023", ParentSessionID: "6dfab805-7885-4fc9-9323-99ee615ec998", KeyName: "laptop", ClientApp: "claude-cli",
 		ClientProtocol: ClientProtocolClaude, RequestedModel: "sonnet", ServedModel: "gpt-6-luna-2026-11",
 		Provider: "openai-compatibility", StatusCode: http.StatusOK, InputTokens: 10, OutputTokens: 5, CachedTokens: 2,
 		ReasoningTokens: 3, LatencyMS: 1500, TTFTMS: 250, StartedAt: startedAt.UTC(), ToolCalls: []ToolCall{},

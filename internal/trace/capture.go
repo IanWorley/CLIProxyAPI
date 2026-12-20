@@ -11,6 +11,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -200,16 +201,22 @@ func (p usagePlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
 // eventFromRecord maps a usage Record onto a TraceEvent. RequestedModel is
 // the name the client asked for (Alias, which the reporter defaults to
 // Model); ServedModel is what the upstream reported (ResponseModel), falling
-// back to the model the proxy routed to (Model).
+// back to the model the proxy routed to (Model). Session ids are normalized
+// like the usage queue's, so trace and usage records share one id.
 func eventFromRecord(ctx context.Context, record coreusage.Record, protocol ClientProtocol) TraceEvent {
 	statusCode := http.StatusOK
 	if record.Failed {
 		statusCode = record.Fail.StatusCode
 	}
+	sessionID := coresession.NormalizeToCanonicalUUID(record.SessionID)
+	parentSessionID := coresession.NormalizeToCanonicalUUID(record.ParentSessionID)
+	if parentSessionID == sessionID {
+		parentSessionID = ""
+	}
 	return TraceEvent{
 		RequestID:       record.RequestID,
-		SessionID:       record.SessionID,
-		ParentSessionID: record.ParentSessionID,
+		SessionID:       sessionID,
+		ParentSessionID: parentSessionID,
 		KeyName:         record.KeyName,
 		ClientApp:       clientAppFromUserAgent(logging.GetClientRequestMetadata(ctx).UserAgent),
 		ClientProtocol:  protocol,
