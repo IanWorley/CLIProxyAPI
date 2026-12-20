@@ -25,10 +25,10 @@ const (
 	storedTimePrecision = time.Microsecond
 
 	traceDay = 24 * time.Hour
-	// DefaultTraceWindow is how far back a read looks when it names no start.
+	// DefaultTraceWindow is how far back a read starts when it names no start.
 	DefaultTraceWindow = traceDay
-	// MaxTraceWindow is the oldest start a read may name. Every read costs
-	// work proportional to the traffic in its window, so the window is capped.
+	// MaxTraceWindow is how far back a read may start. A read costs work
+	// proportional to the traffic in its window, so the window is capped.
 	MaxTraceWindow = 7 * traceDay
 )
 
@@ -56,8 +56,8 @@ type Filter struct {
 	// ErrorsOnly keeps failed rows. Each method documents what failed means.
 	ErrorsOnly bool
 	// Since is the inclusive started_at lower bound of the window; zero reads
-	// the whole history. A read costs work proportional to the traffic since
-	// Since, so callers set it with WindowStart. Pages of one listing share it.
+	// the whole history. Callers set it with WindowStart, and every page of
+	// one listing shares it.
 	Since time.Time
 	// Before is an exclusive started_at cursor; zero starts at the newest row.
 	Before time.Time
