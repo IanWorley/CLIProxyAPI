@@ -140,6 +140,7 @@ func buildV8Paths() []configPath {
 		{"error-logs-max-files", "observability.logs.error-logs-max-files"},
 		{"usage-statistics-enabled", "observability.usage.usage-statistics-enabled"},
 		{"redis-usage-queue-retention-seconds", "observability.usage.redis-usage-queue-retention-seconds"}, {"pprof", "observability.pprof"},
+		{"traces", "observability.traces"},
 	}
 	for _, path := range CredentialConfigPaths() {
 		prefixes = append(prefixes, configPath{path.Legacy, path.Path})
