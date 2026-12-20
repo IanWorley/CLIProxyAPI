@@ -97,23 +97,28 @@ type capture struct {
 }
 
 // BeginCapture starts a capture for one execution and returns ctx carrying it.
-// Tool results are read from requestBody now, while the caller still owns it.
-func BeginCapture(ctx context.Context, entryProtocol string, requestBody []byte) context.Context {
+// Tool results are read from requestBody, in the entry protocol, now while the
+// caller still owns it. Tool calls are read from the response, which arrives in
+// responseProtocol; that differs from entryProtocol only for SDK and plugin
+// executions that ask for another output format. The event records the entry
+// protocol as its ClientProtocol.
+func BeginCapture(ctx context.Context, entryProtocol, responseProtocol string, requestBody []byte) context.Context {
 	q := active.Load()
 	if q == nil {
 		return ctx
 	}
 	protocol := entryProtocols[entryProtocol]
-	parser, ok := toolCallParsers[protocol]
-	if !ok {
+	requestParser, requestOK := toolCallParsers[protocol]
+	responseParser, responseOK := toolCallParsers[entryProtocols[responseProtocol]]
+	if !requestOK || !responseOK {
 		// Shadow any outer capture so a nested execution never joins it.
 		return context.WithValue(ctx, captureKey{}, (*capture)(nil))
 	}
 	return context.WithValue(ctx, captureKey{}, &capture{
 		queue:     q,
 		protocol:  protocol,
-		response:  newResponseReader(parser),
-		toolCalls: parser.requestResults(requestBody),
+		response:  newResponseReader(responseParser),
+		toolCalls: requestParser.requestResults(requestBody),
 	})
 }
 
