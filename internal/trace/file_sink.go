@@ -38,6 +38,9 @@ type fileSink struct {
 
 	day  string
 	file *os.File
+	// totalBytes is the size of all trace files: as listed by the last sweep,
+	// plus what this sink wrote since.
+	totalBytes int64
 }
 
 func newFileSink(cfg config.TraceFileSinkConfig, logsDir string) (Sink, error) {
@@ -97,8 +100,19 @@ func (s *fileSink) Write(_ context.Context, events []TraceEvent) error {
 		}
 		lines = append(append(lines, line...), '\n')
 	}
-	if _, err := s.file.Write(lines); err != nil {
+	written, err := s.file.Write(lines)
+	before := s.totalBytes
+	s.totalBytes += int64(written)
+	if err != nil {
 		return fmt.Errorf("write trace file: %w", err)
+	}
+	// Sweep when this write pushes the total over budget. A total still over
+	// budget after a sweep is made of files it may not or could not delete,
+	// such as the current day's, so the next size sweep waits for the rollover.
+	if s.maxTotalBytes > 0 && before <= s.maxTotalBytes && s.totalBytes > s.maxTotalBytes {
+		if errSweep := s.sweep(); errSweep != nil {
+			log.WithError(errSweep).Warn("trace file retention sweep failed")
+		}
 	}
 	return nil
 }
@@ -150,17 +164,21 @@ type traceFile struct {
 }
 
 // sweep deletes trace files older than maxAgeDays, then the oldest files
-// until the total fits maxTotalBytes. The current day's file is never deleted.
+// until the total fits maxTotalBytes, and records the total that remains. The
+// current day's file is never deleted.
 func (s *fileSink) sweep() error {
 	files, err := s.listTraceFiles()
 	if err != nil {
 		return err
 	}
 	var errs []error
-	remove := func(file traceFile) {
+	// remove deletes file and reports whether it is gone.
+	remove := func(file traceFile) bool {
 		if errRemove := os.Remove(file.path); errRemove != nil {
 			errs = append(errs, errRemove)
+			return false
 		}
+		return true
 	}
 	current := filepath.Join(s.dir, traceFilePrefix+s.day+traceFileSuffix)
 	if s.maxAgeDays > 0 {
@@ -168,28 +186,25 @@ func (s *fileSink) sweep() error {
 		cutoff := today.AddDate(0, 0, -s.maxAgeDays)
 		kept := files[:0]
 		for _, file := range files {
-			if file.day.Before(cutoff) && file.path != current {
-				remove(file)
+			if file.day.Before(cutoff) && file.path != current && remove(file) {
 				continue
 			}
 			kept = append(kept, file)
 		}
 		files = kept
 	}
+	s.totalBytes = 0
+	for _, file := range files {
+		s.totalBytes += file.size
+	}
 	if s.maxTotalBytes > 0 {
-		var total int64
 		for _, file := range files {
-			total += file.size
-		}
-		for _, file := range files {
-			if total <= s.maxTotalBytes {
+			if s.totalBytes <= s.maxTotalBytes {
 				break
 			}
-			if file.path == current {
-				continue
+			if file.path != current && remove(file) {
+				s.totalBytes -= file.size
 			}
-			remove(file)
-			total -= file.size
 		}
 	}
 	return errors.Join(errs...)

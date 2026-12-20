@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,6 +131,36 @@ func TestFileSinkSweepsAgainOnDayRollover(t *testing.T) {
 	}
 	if !got[traceFileName("2026-12-21")] || !got[traceFileName("2026-12-22")] {
 		t.Errorf("files within max age were deleted: %v", got)
+	}
+}
+
+func TestFileSinkSweepsWhenWritesPushTheTotalOverBudget(t *testing.T) {
+	dir := t.TempDir()
+	const kib = 1024
+	// 1000 KiB of older files: just under the 1 MiB budget.
+	writeFileOfSize(t, filepath.Join(dir, traceFileName("2026-12-18")), 700*kib)
+	writeFileOfSize(t, filepath.Join(dir, traceFileName("2026-12-19")), 300*kib)
+	clock := &fakeClock{at: time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)}
+	sink, err := openFileSink(config.TraceFileSinkConfig{Enabled: true, Dir: dir, MaxTotalSizeMB: 1}, "", clock.now)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = sink.Close() })
+	if got := dirNames(t, dir); !got[traceFileName("2026-12-18")] {
+		t.Fatalf("startup sweep deleted a file while under budget: %v", got)
+	}
+
+	big := TraceEvent{RequestID: "big", ToolCalls: []ToolCall{call("call_big", "write", strings.Repeat("a", 64*kib))}}
+	if err = sink.Write(context.Background(), []TraceEvent{big}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	got := dirNames(t, dir)
+	if got[traceFileName("2026-12-18")] {
+		t.Errorf("oldest file survived a write that pushed the total over budget: %v", got)
+	}
+	if !got[traceFileName("2026-12-19")] || !got[traceFileName("2026-12-20")] {
+		t.Errorf("sweep deleted more than needed: %v", got)
 	}
 }
 
