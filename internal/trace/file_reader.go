@@ -218,14 +218,19 @@ func (r *fileReader) read(ctx context.Context, operation string, filter Filter, 
 	return r.readFiles(ctx, operation, files, filter, fn)
 }
 
+// clockRollbackSlack is how far before since's day the reader still looks. An
+// event is written after it starts, so normally its file is dated on or after
+// its start day, but a clock moved back across midnight files it a day early.
+const clockRollbackSlack = traceDay
+
 // windowFiles lists the day files that can hold events of filter's window.
 func (r *fileReader) windowFiles(filter Filter) ([]traceFile, error) {
 	files, err := listTraceFiles(r.dir)
 	if err != nil {
 		return nil, err
 	}
-	sinceDay := filter.Since.UTC().Truncate(traceDay)
-	return slices.DeleteFunc(files, func(file traceFile) bool { return file.day.Before(sinceDay) }), nil
+	firstDay := filter.Since.UTC().Truncate(traceDay).Add(-clockRollbackSlack)
+	return slices.DeleteFunc(files, func(file traceFile) bool { return file.day.Before(firstDay) }), nil
 }
 
 // readStats counts what one read touched, so a slow read can be explained.

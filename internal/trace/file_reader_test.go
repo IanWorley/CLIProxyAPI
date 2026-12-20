@@ -86,11 +86,11 @@ func TestFileReaderRequestsPagesNewestFirstAcrossDayFiles(t *testing.T) {
 
 func TestFileReaderNeverOpensFilesBeforeTheWindow(t *testing.T) {
 	dir := threeDays(t)
-	// Opening either older file fails the read, so a pass proves they were never opened.
-	for day := range 2 {
-		if err := os.Chmod(filepath.Join(dir, traceFileName(readerT0.AddDate(0, 0, day).Format(traceFileDayLayout))), 0); err != nil {
-			t.Fatal(err)
-		}
+	// The window starts on the newest day, so the reader may open the day before it
+	// (clock rollback slack) but never the oldest file. Opening it fails the read,
+	// so a pass proves it was never opened.
+	if err := os.Chmod(filepath.Join(dir, traceFileName(readerT0.Format(traceFileDayLayout))), 0); err != nil {
+		t.Fatal(err)
 	}
 	reader := &fileReader{dir: dir}
 	// The window starts at r7, an hour into the newest day.
@@ -107,6 +107,24 @@ func TestFileReaderNeverOpensFilesBeforeTheWindow(t *testing.T) {
 	}
 	if _, err = reader.ToolCalls(context.Background(), filter); err != nil {
 		t.Fatalf("tool calls opened an older file: %v", err)
+	}
+}
+
+// A clock that moves back across midnight while a request runs writes its
+// event into the previous day's file. The window must still find it.
+func TestFileReaderFindsEventsWrittenBeforeAClockRollback(t *testing.T) {
+	dir := t.TempDir()
+	midnight := readerT0.Truncate(traceDay).AddDate(0, 0, 1)
+	writeTraceDay(t, dir, readerT0.Format(traceFileDayLayout), []TraceEvent{
+		readerEvent("r-old", "s", readerT0),
+		readerEvent("r-rolled-back", "s", midnight.Add(30*time.Second)),
+	}, "")
+	requests, err := (&fileReader{dir: dir}).Requests(context.Background(), Filter{Since: midnight})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := requestIDs(requests.Items); !reflect.DeepEqual(got, []string{"r-rolled-back"}) {
+		t.Fatalf("items = %v, want [r-rolled-back]", got)
 	}
 }
 
